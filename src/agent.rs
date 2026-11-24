@@ -166,6 +166,10 @@ impl Agent {
     /// Cookies in the jar are not sent for a request that sets its own `Cookie`
     /// header. That header is used as is.
     ///
+    /// Cookies match the path sent in the request, including literal dot segments.
+    /// Equivalent IPv6 spellings identify the same host. Automatic cookie handling
+    /// skips hosts that URL parsing rewrites to a different target, such as `127.1`.
+    ///
     /// ```rust
     /// # #[cfg(feature = "json")]
     /// # fn no_run() -> Result<(), ureq::Error> {
