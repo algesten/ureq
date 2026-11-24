@@ -1,5 +1,6 @@
 # Unreleased
 
+  * Check cookie scope against the request URI #1236
   * Honor explicit Cookie headers when using a cookie jar #1236
   * Forward plain HTTP via HTTP(S) proxies by default. Use `force_tunnel(true)` to keep using CONNECT #1242
   * Trim whitespace around NO_PROXY entries #1253

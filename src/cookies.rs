@@ -3,7 +3,7 @@ use std::fmt;
 use std::iter;
 use std::sync::{Mutex, MutexGuard};
 
-use cookie_store::CookieStore;
+use cookie_store::{CookiePath, CookieStore};
 use http::Uri;
 
 use crate::Error;
@@ -64,7 +64,14 @@ impl<'a> Cookie<'a> {
     where
         S: Into<Cow<'a, str>>,
     {
-        let cookie = cookie_store::Cookie::parse(cookie_str, &uri.try_into_url()?)?;
+        let url = uri.try_into_url()?;
+        let mut cookie = cookie_store::Cookie::parse(cookie_str, &url)?;
+        if !cookie.path.is_from_path_attr() && uri.path() != url.path() {
+            // RFC 6265 section 5.1.4 uses the request path up to the last slash.
+            let (dir, _) = uri.path().rsplit_once('/').unwrap_or_default();
+            cookie.path = CookiePath::parse(if dir.is_empty() { "/" } else { dir })
+                .expect("absolute request path");
+        }
         Ok(Cookie(CookieInner::Owned(cookie)))
     }
 
@@ -112,8 +119,9 @@ impl<'a> CookieJar<'a> {
 
     /// Inserts `cookie`, received from `uri`, into the jar, following the rules of the
     /// [IETF RFC6265 Storage Model](https://datatracker.ietf.org/doc/html/rfc6265#section-5.3).
+    /// Returns an error if URL conversion changes the host to a different target.
     pub fn insert(&mut self, cookie: Cookie<'static>, uri: &Uri) -> Result<(), Error> {
-        let url = uri.try_into_url()?;
+        let url = cookie_url(uri)?;
         self.0.insert(cookie.into_owned(), &url)?;
         Ok(())
     }
@@ -152,13 +160,38 @@ impl<'a> CookieJar<'a> {
         iter: impl Iterator<Item = Cookie<'b>>,
         uri: &Uri,
     ) {
-        let url = uri.try_into_url().expect("uri to be a url");
-        let raw_cookies = iter.map(|c| c.0.into_static().into());
-        self.0.store_response_cookies(raw_cookies, &url);
+        let Ok(url) = cookie_url(uri) else {
+            return;
+        };
+        for cookie in iter {
+            // Inserting the raw cookie would recalculate its default path from the URL.
+            if let Err(e) = self.0.insert(cookie.0.into_static(), &url) {
+                debug!("Unable to store cookie: {:?}", e);
+            }
+        }
     }
 
     /// Release the cookie jar.
     pub fn release(self) {}
+}
+
+// Url can interpret a name like 10.5 as an IPv4 address. Only allow a
+// different spelling if both hosts represent the same IPv6 address.
+fn cookie_url(uri: &Uri) -> Result<url::Url, Error> {
+    let url = uri.try_into_url()?;
+    let host = uri.host().unwrap_or_default();
+    if url.host_str().is_some_and(|h| host.eq_ignore_ascii_case(h)) {
+        return Ok(url);
+    }
+    if let Some(url::Host::Ipv6(addr)) = url.host() {
+        let raw = host.strip_prefix('[').and_then(|s| s.strip_suffix(']'));
+        if raw.and_then(|s| s.parse().ok()) == Some(addr) {
+            return Ok(url);
+        }
+    }
+    Err(Error::BadUri(
+        "URL conversion changed the cookie host".into(),
+    ))
 }
 
 // CookieStore::new() changes parameters depending on feature flag "public_suffix".
@@ -186,17 +219,22 @@ impl SharedCookieJar {
     pub(crate) fn get_request_cookies(&self, uri: &Uri) -> String {
         let mut cookies = String::new();
 
-        let url = match uri.try_into_url() {
-            Ok(v) => v,
-            Err(e) => {
-                debug!("Bad url for cookie: {:?}", e);
-                return cookies;
-            }
+        let Ok(url) = cookie_url(uri) else {
+            return cookies;
         };
 
         let store = self.inner.lock().unwrap();
+        let matching = if uri.path() == url.path() {
+            store.matches(&url)
+        } else {
+            store
+                .iter_unexpired()
+                .filter(|c| matches_request(c, uri.path(), &url))
+                .collect()
+        };
 
-        for (name, value) in store.get_request_values(&url) {
+        for cookie in matching {
+            let (name, value) = cookie.name_value();
             if !is_cookie_rfc_compliant(name, value) {
                 debug!("Do not send non compliant cookie: {:?}", name);
                 continue;
@@ -215,6 +253,25 @@ impl SharedCookieJar {
 
         cookies
     }
+}
+
+// Url normalized the path. Match the literal request path (RFC 6265 section
+// 5.1.4), then let cookie_store enforce its usual domain and scheme rules.
+fn matches_request(cookie: &cookie_store::Cookie<'_>, path: &str, url: &url::Url) -> bool {
+    let Some(rest) = path.strip_prefix(cookie.path.as_ref()) else {
+        return false;
+    };
+    if !rest.is_empty() && !cookie.path.ends_with('/') && !rest.starts_with('/') {
+        return false;
+    }
+
+    // Avoid cloning cookies for unrelated hosts when scanning the jar.
+    if !cookie.domain.matches(url) {
+        return false;
+    }
+    let mut candidate = cookie.clone();
+    candidate.path = CookiePath::parse("/").unwrap();
+    candidate.matches(url)
 }
 
 fn is_cookie_rfc_compliant(name: &str, value: &str) -> bool {
@@ -310,6 +367,274 @@ mod test {
 
     fn uri() -> Uri {
         Uri::try_from("https://example.test").unwrap()
+    }
+
+    #[test]
+    fn request_cookies_match_the_wire_target() {
+        // Same host and path, whatever the spelling.
+        assert_eq!(cookies_for("http://a.test/alice/x"), "a=1");
+        assert_eq!(cookies_for("http://A.test:80/alice/..x?y=/../"), "a=1");
+        assert_eq!(cookies_for("http://a.test/alice/%2e%2E%2f{x}/ä"), "a=1");
+        assert_eq!(cookies_for("http://10.0.0.5/alice"), "a=1");
+        assert_eq!(cookies_for("http://[0:0::1]/alice"), "a=1");
+
+        // These are names to resolve, Url makes them the address 10.0.0.5.
+        assert_eq!(cookies_for("http://10.0.0.5./alice"), "");
+        assert_eq!(cookies_for("http://10.5/alice"), "");
+        assert_eq!(cookies_for("http://0xa.0.0.5/alice"), "");
+
+        // These are sent as they are, Url makes them /alice.
+        assert_eq!(cookies_for("http://a.test/mallory/../alice"), "");
+        assert_eq!(cookies_for("http://a.test/mallory/.%2E/alice"), "");
+        assert_eq!(cookies_for("http://a.test/mallory\\..\\alice"), "");
+        assert_eq!(cookies_for("http://a.test/./alice"), "");
+    }
+
+    fn cookies_for(uri: &'static str) -> String {
+        let jar = SharedCookieJar::new();
+        for origin in ["http://a.test/", "http://10.0.0.5/", "http://[::1]/"] {
+            let origin = Uri::from_static(origin);
+            let cookie = Cookie::parse("a=1; Path=/alice", &origin).unwrap();
+            jar.lock().insert(cookie, &origin).unwrap();
+        }
+        jar.get_request_cookies(&Uri::from_static(uri))
+    }
+
+    #[test]
+    fn response_cookies_match_the_wire_target() {
+        assert_eq!(stored_from("http://10.0.0.5/alice"), 1);
+        assert_eq!(stored_from("http://10.0.0.5./alice"), 0);
+        assert_eq!(stored_from("http://a.test/alice/x"), 1);
+        assert_eq!(stored_from("http://[0:0::1]/alice"), 1);
+    }
+
+    fn stored_from(uri: &'static str) -> usize {
+        let uri = Uri::from_static(uri);
+        let jar = SharedCookieJar::new();
+        let cookie = Cookie::parse("a=1", &uri).unwrap();
+        let mut lock = jar.lock();
+        lock.store_response_cookies(iter::once(cookie), &uri);
+        lock.iter().count()
+    }
+
+    #[test]
+    fn cookies_use_literal_request_paths() {
+        let jar = SharedCookieJar::new();
+        let uri = Uri::from_static("http://a.test/other/../alice");
+        let cookies = [
+            "root=1; Path=/",
+            "other=1; Path=/other",
+            "alice=1; Path=/alice",
+            "default=1",
+            "secure=1; Path=/; Secure",
+        ]
+        .into_iter()
+        .map(|s| Cookie::parse(s, &uri).unwrap());
+        jar.lock().store_response_cookies(cookies, &uri);
+
+        assert!(jar.lock().get("a.test", "/other/..", "default").is_some());
+        assert_eq!(jar.get_request_cookies(&uri), "root=1; other=1; default=1");
+        let encoded = Uri::from_static("http://a.test/other/%2e%2e/alice");
+        assert_eq!(jar.get_request_cookies(&encoded), "root=1; other=1");
+        let canonical = Uri::from_static("http://a.test/alice");
+        assert_eq!(jar.get_request_cookies(&canonical), "root=1; alice=1");
+        let different = Uri::from_static("http://b.test/other/../alice");
+        assert_eq!(jar.get_request_cookies(&different), "");
+        let boundary = Uri::from_static("http://a.test/others/../alice");
+        assert_eq!(jar.get_request_cookies(&boundary), "root=1");
+    }
+
+    #[test]
+    fn literal_cookie_path_boundaries() {
+        let jar = SharedCookieJar::new();
+        let uri = Uri::from_static("https://a.test/");
+        for cookie in ["base=1; Path=/a", "dir=1; Path=/a/", "dot=1; Path=/a/.."] {
+            jar.lock()
+                .insert(Cookie::parse(cookie, &uri).unwrap(), &uri)
+                .unwrap();
+        }
+        for (path, expected) in [
+            ("/a", "base=1"),
+            ("/a/", "base=1; dir=1"),
+            ("/a/.", "base=1; dir=1"),
+            ("/a/..", "base=1; dir=1; dot=1"),
+            ("/a/../x", "base=1; dir=1; dot=1"),
+            ("/a/..x/../y", "base=1; dir=1"),
+            ("/a//../x", "base=1; dir=1"),
+            ("/a/%2e%2E/y", "base=1; dir=1"),
+            ("/a/../y?x=/b", "base=1; dir=1; dot=1"),
+            ("/a/ä", "base=1; dir=1"),
+            ("/a%2fx/../a", ""),
+            ("/a\\x/../a", ""),
+            ("/aa/../a", ""),
+            ("/A/../a", ""),
+            ("/./a", ""),
+            ("/%2e/a", ""),
+        ] {
+            let uri = format!("https://a.test{path}").parse().unwrap();
+            assert_eq!(jar.get_request_cookies(&uri), expected, "{path}");
+        }
+    }
+
+    #[test]
+    fn response_cookie_default_paths() {
+        for (path, expected) in [
+            ("/", "/"),
+            ("/..", "/"),
+            ("/x/", "/x"),
+            ("/x/../y", "/x/.."),
+            ("/x/./y?z=/abc", "/x/."),
+            ("/x/%2e%2E/y", "/x/%2e%2E"),
+            ("/x//../", "/x//.."),
+            ("/x\\y/z", "/x\\y"),
+            ("/ä/b", "/ä"),
+        ] {
+            let uri: Uri = format!("https://a.test{path}").parse().unwrap();
+            for header in ["k=v", "k=v; Path=relative", "k=v; Path="] {
+                let jar = SharedCookieJar::new();
+                let cookie = Cookie::parse(header, &uri).unwrap();
+                jar.lock().store_response_cookies(iter::once(cookie), &uri);
+                assert!(
+                    jar.lock().get("a.test", expected, "k").is_some(),
+                    "{path} {header}"
+                );
+                assert_eq!(jar.get_request_cookies(&uri), "k=v", "{path} {header}");
+            }
+        }
+    }
+
+    #[test]
+    fn literal_paths_preserve_cookie_attributes() {
+        let jar = SharedCookieJar::new();
+        let uri = Uri::from_static("https://a.test/a/../x");
+        let cookies = [
+            "host=1; HttpOnly",
+            "domain=1; Domain=a.test; Secure",
+            "gone=1; Max-Age=0",
+        ]
+        .into_iter()
+        .map(|s| Cookie::parse(s, &uri).unwrap());
+        jar.lock().store_response_cookies(cookies, &uri);
+        for (target, expected) in [
+            ("https://a.test/a/../x", "host=1; domain=1"),
+            ("http://a.test/a/../x", "host=1"),
+            ("https://sub.a.test/a/../x", "domain=1"),
+            ("http://sub.a.test/a/../x", ""),
+            ("https://other.test/a/../x", ""),
+            ("https://a.test/x", ""),
+        ] {
+            assert_eq!(
+                jar.get_request_cookies(&Uri::from_static(target)),
+                expected,
+                "{target}"
+            );
+        }
+        for (value, expected) in [
+            ("host=2", "host=2; domain=1"),
+            ("host=; Max-Age=0", "domain=1"),
+        ] {
+            let cookie = Cookie::parse(value, &uri).unwrap();
+            jar.lock().store_response_cookies(iter::once(cookie), &uri);
+            assert_eq!(jar.get_request_cookies(&uri), expected);
+        }
+    }
+
+    #[test]
+    fn equivalent_ipv6_hosts_share_cookies() {
+        let jar = SharedCookieJar::new();
+        let origin = Uri::from_static("https://[2001:0DB8:0:0:0:0:0:1]/a/../x");
+        let cookie = Cookie::parse("k=v; Path=/a", &origin).unwrap();
+        jar.lock()
+            .store_response_cookies(iter::once(cookie), &origin);
+        for (host, expected) in [
+            ("[2001:db8::1]", "k=v"),
+            ("[2001:DB8::1]:8443", "k=v"),
+            ("[2001:0db8:0:0::1]", "k=v"),
+            ("[2001:db8::2]", ""),
+            ("[::1]", ""),
+        ] {
+            let uri = format!("https://{host}/a/../x").parse().unwrap();
+            assert_eq!(jar.get_request_cookies(&uri), expected, "{host}");
+        }
+    }
+
+    #[test]
+    fn ambiguous_hosts_are_skipped_in_both_directions() {
+        for host in ["10.5", "10.0.0.5.", "0xa.0.0.5"] {
+            let uri = format!("http://{host}/a/../x").parse().unwrap();
+            let jar = SharedCookieJar::new();
+            let cookie = Cookie::parse("k=v; Path=/", &uri).unwrap();
+            assert!(matches!(
+                jar.lock().insert(cookie, &uri),
+                Err(Error::BadUri(_))
+            ));
+            let cookie = Cookie::parse("k=v; Path=/", &uri).unwrap();
+            jar.lock().store_response_cookies(iter::once(cookie), &uri);
+            assert_eq!(jar.lock().iter().count(), 0, "{host}");
+            let canonical = Uri::from_static("http://10.0.0.5/");
+            let cookie = Cookie::parse("k=v; Path=/", &canonical).unwrap();
+            jar.lock().insert(cookie, &canonical).unwrap();
+            assert_eq!(jar.get_request_cookies(&uri), "", "{host}");
+        }
+    }
+
+    #[cfg(feature = "json")]
+    #[test]
+    fn literal_default_path_survives_json_round_trip() {
+        let jar = SharedCookieJar::new();
+        let uri = Uri::from_static("https://a.test/other/../alice");
+        let cookie = Cookie::parse("k=v; Max-Age=3600", &uri).unwrap();
+        jar.lock().insert(cookie, &uri).unwrap();
+        let mut bytes = vec![];
+        jar.lock().save_json(&mut bytes).unwrap();
+        let restored = SharedCookieJar::new();
+        restored.lock().load_json(bytes.as_slice()).unwrap();
+        assert_eq!(restored.get_request_cookies(&uri), "k=v");
+        let normalized = Uri::from_static("https://a.test/alice");
+        assert_eq!(restored.get_request_cookies(&normalized), "");
+    }
+
+    #[cfg(feature = "_test")]
+    #[test]
+    fn request_and_response_use_the_same_literal_path() {
+        use crate::transport::set_handler_cb;
+        let agent = crate::Agent::new_with_defaults();
+        set_handler_cb(
+            "/cookie-wire/../seed",
+            200,
+            &[("Set-Cookie", "k=v")],
+            &[],
+            |req| {
+                assert_eq!(req.uri().path(), "/cookie-wire/../seed");
+            },
+        );
+        agent
+            .get("http://a.test/cookie-wire/../seed")
+            .call()
+            .unwrap();
+        for (path, explicit, expected) in [
+            ("/cookie-wire/../read", None, Some("k=v")),
+            ("/cookie-wire/../override", Some("k=mine"), Some("k=mine")),
+            ("/cookie-wire/../again", None, Some("k=v")),
+            ("/cookie-wire-read", None, None),
+        ] {
+            set_handler_cb(path, 200, &[], &[], move |req| {
+                assert_eq!(req.uri().path(), path);
+                assert_eq!(
+                    req.headers().get_all("cookie").iter().count(),
+                    usize::from(expected.is_some())
+                );
+                assert_eq!(
+                    req.headers().get("cookie").map(|v| v.to_str().unwrap()),
+                    expected
+                );
+            });
+            let mut request = agent.get(format!("http://a.test{path}"));
+            if let Some(value) = explicit {
+                request = request.header("Cookie", value);
+            }
+            request.call().unwrap();
+        }
     }
 
     #[test]
