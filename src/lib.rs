@@ -1432,6 +1432,30 @@ pub(crate) mod test {
 
     #[test]
     #[cfg(feature = "_test")]
+    fn http_forward_proxy_uses_request_user_agent() {
+        use crate::transport::set_handler_cb;
+
+        set_handler_cb("forward-ua.test", 200, &[], &[], |req| {
+            assert_eq!(req.method(), http::Method::GET);
+            assert_eq!(req.headers()["user-agent"], "request-level");
+        });
+
+        let proxy = Proxy::new("http://forward-ua.test:1234").unwrap();
+        let agent = Agent::config_builder()
+            .proxy(Some(proxy))
+            .user_agent("invalid\nvalue")
+            .build()
+            .new_agent();
+
+        agent
+            .get("http://example.test/get")
+            .header("User-Agent", "request-level")
+            .call()
+            .unwrap();
+    }
+
+    #[test]
+    #[cfg(feature = "_test")]
     fn http_connect_proxy() {
         init_test_log();
 
@@ -1449,6 +1473,41 @@ pub(crate) mod test {
 
         let mut res = agent.get("http://httpbin.org/get").call().unwrap();
         res.body_mut().read_to_string().unwrap();
+    }
+
+    #[test]
+    #[cfg(feature = "_test")]
+    fn http_connect_proxy_rejects_invalid_user_agent() {
+        init_test_log();
+
+        let proxy = Proxy::builder(ProxyProtocol::Http)
+            .host("connect-proxy")
+            .port(1234)
+            .force_tunnel(true)
+            .build()
+            .unwrap();
+
+        for user_agent in [
+            "bad\r\nX-Injected: 1",
+            "bad\r\n\r\nGET http://other.test/ HTTP/1.1\r\nX-Rest: ",
+            "bad\nX-Injected: 1",
+        ] {
+            let agent = Agent::config_builder()
+                .proxy(Some(proxy.clone()))
+                .user_agent(user_agent)
+                .build()
+                .new_agent();
+
+            // With a user-agent header on the request, the configured
+            // value is only used for the CONNECT request to the proxy.
+            let err = agent
+                .get("http://httpbin.org/get")
+                .header("user-agent", "request-level")
+                .call()
+                .unwrap_err();
+
+            assert!(matches!(err, Error::Http(_)), "{:?}", err);
+        }
     }
 
     #[test]

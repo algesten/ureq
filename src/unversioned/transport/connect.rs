@@ -3,7 +3,7 @@ use std::fmt;
 use std::io::Write;
 use ureq_proto::parser::try_parse_response;
 
-use http::StatusCode;
+use http::{HeaderValue, StatusCode};
 
 use crate::Error;
 use crate::config::DEFAULT_USER_AGENT;
@@ -54,6 +54,18 @@ impl<In: Transport> Connector<In> for ConnectProxyConnector {
             return Ok(None);
         }
 
+        // Forwarding uses the request's headers. Only CONNECT writes the configured
+        // User-Agent separately, even when the request overrides it.
+        let forward = details.config.forward_proxy(target).is_some();
+        let user_agent = if forward {
+            None
+        } else {
+            details.config.user_agent().as_str(DEFAULT_USER_AGENT)
+        };
+        if let Some(v) = user_agent {
+            HeaderValue::from_str(v).map_err(http::Error::from)?;
+        }
+
         // TODO(martin): it's a bit weird to put the CONNECT proxy
         // resolver timeout as part of Timeout::Connect, but we don't
         // have anything more granular for now.
@@ -91,7 +103,7 @@ impl<In: Transport> Connector<In> for ConnectProxyConnector {
 
         // Plain-HTTP forwarding: the request goes to the proxy in absolute-form, there is
         // no tunnel. The transport may be TLS to the proxy, but the target is plain HTTP.
-        if details.config.forward_proxy(target).is_some() {
+        if forward {
             trace!("Forward plain HTTP via proxy");
             return Ok(Some(Either::B(transport)));
         }
@@ -119,7 +131,7 @@ impl<In: Transport> Connector<In> for ConnectProxyConnector {
 
         write!(w, "CONNECT {}:{} HTTP/1.1\r\n", target_host, target_port)?;
         write!(w, "Host: {}:{}\r\n", target_host, target_port)?;
-        if let Some(v) = details.config.user_agent().as_str(DEFAULT_USER_AGENT) {
+        if let Some(v) = user_agent {
             write!(w, "User-Agent: {}\r\n", v)?;
         }
         write!(w, "Proxy-Connection: Keep-Alive\r\n")?;
