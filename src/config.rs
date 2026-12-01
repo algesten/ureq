@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use http::Uri;
+use http::uri::Scheme;
 
 use crate::middleware::{Middleware, MiddlewareChain};
 use crate::{Agent, AsSendBody, Proxy, RequestBuilder};
@@ -256,6 +257,20 @@ impl Config {
         }
 
         Some(proxy.uri())
+    }
+
+    /// The proxy to forward this request to in absolute-form, instead of tunnelling.
+    ///
+    /// This is the single decision point for forwarding plain HTTP via a CONNECT-type proxy.
+    pub(crate) fn forward_proxy(&self, uri: &Uri) -> Option<&Proxy> {
+        let proxy = self.proxy.as_ref()?;
+
+        let forward = proxy.protocol().is_connect()
+            && proxy.forward_http()
+            && uri.scheme() == Some(&Scheme::HTTP)
+            && !proxy.is_no_proxy(uri);
+
+        forward.then_some(proxy)
     }
 
     pub(crate) fn max_redirects_do_error(&self) -> bool {

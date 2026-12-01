@@ -278,6 +278,9 @@ fn add_headers(
     body: &mut SendBody,
     uri: &Uri,
 ) -> Result<(), Error> {
+    let forward_proxy = config.forward_proxy(uri);
+    call.absolute_form(forward_proxy.is_some());
+
     let headers = call.headers();
 
     let send_body_mode = if headers.has_send_body_mode() {
@@ -288,6 +291,15 @@ fn add_headers(
     let has_header_accept_enc = headers.has_accept_encoding();
     let has_header_ua = headers.has_user_agent();
     let has_header_accept = headers.has_accept();
+    let has_header_proxy_auth = headers.contains_key(header::PROXY_AUTHORIZATION);
+
+    if !has_header_proxy_auth {
+        if let Some(auth) = forward_proxy.and_then(|p| p.basic_auth_value()) {
+            // unwrap is ok because base64 and "Basic " are valid header value bytes.
+            let value = HeaderValue::from_str(&auth).unwrap();
+            call.header(header::PROXY_AUTHORIZATION, value)?;
+        }
+    }
 
     #[cfg(not(feature = "cookies"))]
     {
@@ -379,7 +391,10 @@ fn connect(
 
     // For most proxy configs, the proxy itself should resolve the host name we are connecting to.
     // However for SOCKS4, we must do it and pass the resolved IP to the proxy.
-    let is_proxy_local_resolve = config.proxy().map(|p| p.resolve_target()).unwrap_or(false);
+    // A request forwarded to an HTTP proxy names its target in the request line, so the
+    // resolved address would go unused.
+    let is_proxy_local_resolve = config.proxy().map(|p| p.resolve_target()).unwrap_or(false)
+        && config.forward_proxy(uri).is_none();
 
     // Tells if this host matches NO_PROXY
     let is_no_proxy = config.proxy().map(|p| p.is_no_proxy(uri)).unwrap_or(false);
