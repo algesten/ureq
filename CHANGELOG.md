@@ -3,7 +3,7 @@
   * Expose the encoded multipart body length via `Form::content_length` #1235
   * Honor connection deadlines during CONNECT and TCP fallback #1233
   * Update cookie to 0.18.3 for RUSTSEC-2026-0594 #1240
-  * Tolerate rejected socket timeout updates on iOS, tvOS, watchOS and visionOS, as on macOS #1241
+  * Tolerate rejected socket timeout updates on iOS, tvOS, watchOS and visionOS, as on macOS #1244
 
 # 3.5.2
 
