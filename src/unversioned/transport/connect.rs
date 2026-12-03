@@ -1,5 +1,3 @@
-use base64::Engine;
-use base64::prelude::BASE64_STANDARD;
 use std::borrow::Cow;
 use std::fmt;
 use std::io::Write;
@@ -88,6 +86,13 @@ impl<In: Transport> Connector<In> for ConnectProxyConnector {
         // unwrap is ok because connect_proxy_uri() above checks it.
         let proxy = details.config.proxy().unwrap();
 
+        // Plain-HTTP forwarding: the request goes to the proxy in absolute-form, there is
+        // no tunnel. The transport may be TLS to the proxy, but the target is plain HTTP.
+        if details.config.forward_proxy(target).is_some() {
+            trace!("Forward plain HTTP via proxy");
+            return Ok(Some(Either::B(transport)));
+        }
+
         let mut w = TransportAdapter::new(transport, details.current_time.clone());
         w.set_timeout_at(details.timeout, details.now);
 
@@ -116,15 +121,8 @@ impl<In: Transport> Connector<In> for ConnectProxyConnector {
         }
         write!(w, "Proxy-Connection: Keep-Alive\r\n")?;
 
-        let use_creds = proxy.username().is_some() || proxy.password().is_some();
-
-        if use_creds {
-            let user = proxy.username().unwrap_or_default();
-            let pass = proxy.password().unwrap_or_default();
-            let creds = BASE64_STANDARD.encode(format!("{}:{}", user, pass));
-            // "Basic" in canonical casing: the scheme is case-insensitive per
-            // RFC 9110, but some proxies reject the lowercase form outright.
-            write!(w, "Proxy-Authorization: Basic {}\r\n", creds)?;
+        if let Some(auth) = proxy.basic_auth_value() {
+            write!(w, "Proxy-Authorization: {}\r\n", auth)?;
         }
 
         write!(w, "\r\n")?;

@@ -406,6 +406,18 @@ impl fmt::Debug for PoolKey {
 
 impl<'a, 'b> From<&'a ConnectionDetails<'b>> for PoolKey {
     fn from(details: &'a ConnectionDetails) -> Self {
+        // Forwarded plain-HTTP requests go to the proxy whatever the target host, so
+        // key on the proxy's authority to reuse one proxy connection across targets.
+        if let Some(proxy) = details.config.forward_proxy(details.uri) {
+            let scheme = details.uri.scheme().expect("uri with scheme").clone();
+            let authority = proxy
+                .uri()
+                .authority()
+                .expect("proxy with authority")
+                .clone();
+            let inner = PoolKeyInner(scheme, authority, Some(proxy.clone()));
+            return PoolKey(Arc::new(inner));
+        }
         PoolKey::new(details.uri, details.config.proxy())
     }
 }

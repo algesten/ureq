@@ -1,3 +1,5 @@
+use base64::Engine;
+use base64::prelude::BASE64_STANDARD;
 use std::convert::{TryFrom, TryInto};
 use std::fmt;
 use std::sync::Arc;
@@ -16,9 +18,11 @@ const REGISTRY_PATH: &str = r#"Software\Microsoft\Windows\CurrentVersion\Interne
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[non_exhaustive]
 pub enum ProxyProtocol {
-    /// CONNECT proxy over HTTP
+    /// HTTP proxy: CONNECT tunnel, or forwarding of plain-HTTP requests
+    /// with [`ProxyBuilder::forward_http()`]
     Http,
-    /// CONNECT proxy over HTTPS
+    /// HTTPS proxy: CONNECT tunnel, or forwarding of plain-HTTP requests
+    /// with [`ProxyBuilder::forward_http()`]
     Https,
     /// A SOCKS4 proxy
     Socks4,
@@ -79,6 +83,12 @@ impl ProxyProtocol {
 /// * `SOCKS4A`: SOCKS4A proxy (requires **socks-proxy** feature)
 /// * `SOCKS5`: SOCKS5 proxy (requires **socks-proxy** feature)
 ///
+/// # Forwarding plain HTTP
+///
+/// By default `http` and `https` proxies get a CONNECT tunnel for every target. With
+/// [`ProxyBuilder::forward_http()`], requests to `http://` targets are instead sent to the
+/// proxy with the full URL as request target; `https://` targets are still tunnelled.
+///
 /// # DNS Resolution
 ///
 /// The `resolve_target` setting controls where DNS resolution happens:
@@ -128,6 +138,7 @@ struct ProxyInner {
     from_env: bool,
     resolve_target: bool,
     no_proxy: Option<NoProxy>,
+    forward_http: bool,
 }
 
 impl Proxy {
@@ -157,7 +168,7 @@ impl Proxy {
     /// * `john:smith@socks.google.com:8000`
     /// * `localhost`
     pub fn new(proxy: &str) -> Result<Self, Error> {
-        Self::new_with_flag(proxy, None, false, None)
+        Self::new_with_flag(proxy, None, false, None, false)
     }
 
     /// Creates a proxy config using a builder.
@@ -170,6 +181,7 @@ impl Proxy {
             password: None,
             resolve_target: p.default_resolve_target(),
             no_proxy: None,
+            forward_http: false,
         }
     }
 
@@ -178,6 +190,7 @@ impl Proxy {
         no_proxy: Option<NoProxy>,
         from_env: bool,
         resolve_target: Option<bool>,
+        forward_http: bool,
     ) -> Result<Self, Error> {
         let mut uri = proxy.parse::<Uri>().or(Err(Error::InvalidProxyUrl))?;
 
@@ -208,6 +221,7 @@ impl Proxy {
             from_env,
             resolve_target,
             no_proxy,
+            forward_http,
         };
 
         Ok(Self {
@@ -242,7 +256,7 @@ impl Proxy {
         let no_proxy = NoProxy::try_from_env();
         for attempt in TRY_ENV {
             if let Ok(env) = std::env::var(attempt) {
-                if let Ok(proxy) = Self::new_with_flag(&env, no_proxy.clone(), true, None) {
+                if let Ok(proxy) = Self::new_with_flag(&env, no_proxy.clone(), true, None, false) {
                     return Some(proxy);
                 }
             }
@@ -269,7 +283,8 @@ impl Proxy {
                 .get_value::<String, _>("ProxyServer")
                 .ok()
                 .and_then(|proxy| {
-                    Self::new_with_flag(&format!("http://{proxy}"), no_proxy, true, None).ok()
+                    Self::new_with_flag(&format!("http://{proxy}"), no_proxy, true, None, false)
+                        .ok()
                 })
         }
         #[cfg(not(all(windows, feature = "win-system-proxy")))]
@@ -331,6 +346,26 @@ impl Proxy {
         self.inner.resolve_target
     }
 
+    /// Whether plain-HTTP requests are forwarded to the proxy instead of tunnelled.
+    ///
+    /// See [`ProxyBuilder::forward_http()`]. Defaults to `false`.
+    pub fn forward_http(&self) -> bool {
+        self.inner.forward_http
+    }
+
+    /// The Basic `Proxy-Authorization` header value, if credentials are set.
+    pub(crate) fn basic_auth_value(&self) -> Option<String> {
+        if self.inner.username.is_none() && self.inner.password.is_none() {
+            return None;
+        }
+        let user = self.username().unwrap_or_default();
+        let pass = self.password().unwrap_or_default();
+        let creds = BASE64_STANDARD.encode(format!("{}:{}", user, pass));
+        // "Basic" in canonical casing: the scheme is case-insensitive per
+        // RFC 9110, but some proxies reject the lowercase form outright.
+        Some(format!("Basic {}", creds))
+    }
+
     /// Tells if this entry matches anything on the NO_PROXY list.
     ///
     /// This method is used by Proxy Connectors to decide if a connection to the given host
@@ -371,6 +406,7 @@ pub struct ProxyBuilder {
     password: Option<String>,
     resolve_target: bool,
     no_proxy: Option<NoProxy>,
+    forward_http: bool,
 }
 
 impl ProxyBuilder {
@@ -422,6 +458,27 @@ impl ProxyBuilder {
     /// in the "normal" case, we let the proxy itself resolve host names.
     pub fn resolve_target(mut self, do_resolve: bool) -> Self {
         self.resolve_target = do_resolve;
+        self
+    }
+
+    /// Forward plain-HTTP requests to the proxy instead of tunnelling them.
+    ///
+    /// When `true` and the proxy is `http` or `https`, requests to `http://` targets are
+    /// sent to the proxy with the full URL as request target (absolute-form, RFC 9112
+    /// section 3.2.2) instead of through a CONNECT tunnel. `https://` targets are still
+    /// tunnelled with CONNECT. Ignored for SOCKS proxies.
+    ///
+    /// The proxy resolves the target of a forwarded request, whatever
+    /// [`resolve_target()`](Self::resolve_target) says.
+    ///
+    /// The proxy's own answers, such as `407 Proxy Authentication Required`, `403` or
+    /// `502`, then come back as ordinary responses (so [`Error::StatusCode`] when
+    /// [`http_status_as_error`](crate::config::ConfigBuilder::http_status_as_error) is on)
+    /// rather than [`Error::ConnectProxyFailed`].
+    ///
+    /// Defaults to `false`.
+    pub fn forward_http(mut self, v: bool) -> Self {
+        self.forward_http = v;
         self
     }
 
@@ -477,7 +534,13 @@ impl ProxyBuilder {
         // validation and normalization in new_with_flag. This could be refactored
         // in the future.
         let proxy = format!("{}://{}{}:{}", self.protocol, userpass, host, port);
-        Proxy::new_with_flag(&proxy, self.no_proxy, false, Some(self.resolve_target))
+        Proxy::new_with_flag(
+            &proxy,
+            self.no_proxy,
+            false,
+            Some(self.resolve_target),
+            self.forward_http,
+        )
     }
 }
 
@@ -682,6 +745,44 @@ mod tests {
     use std::str::FromStr;
 
     use super::*;
+
+    #[test]
+    fn forward_http_defaults_to_false() {
+        assert!(!Proxy::new("http://localhost").unwrap().forward_http());
+        let builder = Proxy::builder(ProxyProtocol::Http);
+        assert!(!builder.build().unwrap().forward_http());
+    }
+
+    #[test]
+    fn forward_http_setter() {
+        let proxy = Proxy::builder(ProxyProtocol::Http)
+            .forward_http(true)
+            .build()
+            .unwrap();
+        assert!(proxy.forward_http());
+    }
+
+    #[test]
+    fn forward_http_is_part_of_equality() {
+        let off = Proxy::builder(ProxyProtocol::Http).build().unwrap();
+        let on = Proxy::builder(ProxyProtocol::Http)
+            .forward_http(true)
+            .build()
+            .unwrap();
+        assert_ne!(off, on);
+    }
+
+    #[test]
+    fn basic_auth_value_encodes_credentials() {
+        let proxy = Proxy::new("http://user:pass@localhost").unwrap();
+        assert_eq!(proxy.basic_auth_value().unwrap(), "Basic dXNlcjpwYXNz");
+        assert!(
+            Proxy::new("http://localhost")
+                .unwrap()
+                .basic_auth_value()
+                .is_none()
+        );
+    }
 
     #[test]
     fn parse_proxy_fakeproto() {
@@ -1048,13 +1149,13 @@ mod tests {
 
     #[test]
     fn proxy_empty_env_url() {
-        let result = Proxy::new_with_flag("", None, false, None);
+        let result = Proxy::new_with_flag("", None, false, None, false);
         assert!(result.is_err());
     }
 
     #[test]
     fn proxy_invalid_env_url() {
-        let result = Proxy::new_with_flag("r32/?//52:**", None, false, None);
+        let result = Proxy::new_with_flag("r32/?//52:**", None, false, None, false);
         assert!(result.is_err());
     }
 
