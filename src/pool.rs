@@ -438,6 +438,48 @@ mod test {
 
         assert_eq!(agent.pool_count(), 0);
     }
+
+    #[test]
+    fn reuse_after_reading_exactly_content_length() {
+        use crate::test::init_test_log;
+        use crate::transport::set_handler;
+        use std::io::Read;
+
+        init_test_log();
+
+        // A reader that knows the length and stops at the last byte never
+        // asks for the end of the body. The connection is still complete.
+        set_handler("/exact", 200, &[("content-length", "5")], b"hello");
+
+        let agent = crate::Agent::new_with_defaults();
+        let mut res = agent.get("https://example.test/exact").call().unwrap();
+        let mut buf = [0; 5];
+        res.body_mut().as_reader().read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"hello");
+
+        assert_eq!(agent.pool_count(), 1);
+    }
+
+    #[test]
+    fn no_reuse_before_the_whole_body_is_read() {
+        use crate::test::init_test_log;
+        use crate::transport::set_handler;
+        use std::io::Read;
+
+        init_test_log();
+
+        set_handler("/partial", 200, &[("content-length", "5")], b"hello");
+
+        let agent = crate::Agent::new_with_defaults();
+        let mut res = agent.get("https://example.test/partial").call().unwrap();
+        let mut buf = [0; 3];
+        res.body_mut().as_reader().read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"hel");
+        assert_eq!(agent.pool_count(), 0);
+
+        drop(res);
+        assert_eq!(agent.pool_count(), 0);
+    }
 }
 
 #[cfg(test)]

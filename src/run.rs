@@ -668,6 +668,11 @@ impl BodyHandler {
                 connection.consume_input(input_used);
 
                 if output_used > 0 {
+                    // A reader that stops at the Content-Length never reads the end of
+                    // the body, so the connection is released with the last bytes.
+                    if call.can_proceed() {
+                        self.ended()?;
+                    }
                     return Ok(output_used);
                 }
 
@@ -706,6 +711,9 @@ impl BodyHandler {
             connection.consume_input(input_used);
 
             if output_used > 0 {
+                if call.can_proceed() {
+                    self.ended()?;
+                }
                 return Ok(output_used);
             } else if input_ended {
                 self.ended()?;
