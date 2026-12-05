@@ -1,5 +1,6 @@
 # Unreleased
 
+  * Reuse connections after reading exactly the response Content-Length #1246
   * Default to aws-lc-rs for rustls for hybrid post-quantum (PQC) key exchange #1248
   * Expose the encoded multipart body length via `Form::content_length` #1235
   * Honor connection deadlines during CONNECT and TCP fallback #1233

@@ -645,16 +645,7 @@ impl BodyHandler {
         };
 
         loop {
-            let body_fulfilled = match call.body_mode() {
-                BodyMode::NoBody => unreachable!("must be a BodyMode for BodyHandler"),
-                // These modes are fulfilled by either reaching the content-length or
-                // receiving an end chunk delimiter.
-                BodyMode::LengthDelimited(_) | BodyMode::Chunked => call.can_proceed(),
-                // This mode can only end once remote closes
-                BodyMode::CloseDelimited => false,
-            };
-
-            if body_fulfilled {
+            if Self::body_fulfilled(call) {
                 self.ended()?;
                 return Ok(0);
             }
@@ -668,6 +659,11 @@ impl BodyHandler {
                 connection.consume_input(input_used);
 
                 if output_used > 0 {
+                    // A reader that stops at the Content-Length never reads the end of
+                    // the body, so the connection is released with the last bytes.
+                    if Self::body_fulfilled(call) {
+                        self.ended()?;
+                    }
                     return Ok(output_used);
                 }
 
@@ -706,6 +702,9 @@ impl BodyHandler {
             connection.consume_input(input_used);
 
             if output_used > 0 {
+                if Self::body_fulfilled(call) {
+                    self.ended()?;
+                }
                 return Ok(output_used);
             } else if input_ended {
                 self.ended()?;
@@ -719,6 +718,17 @@ impl BodyHandler {
                 // This is an error case we don't want to see.
                 return Err(Error::BodyStalled);
             }
+        }
+    }
+
+    fn body_fulfilled(call: &Call<RecvBody>) -> bool {
+        match call.body_mode() {
+            BodyMode::NoBody => unreachable!("must be a BodyMode for BodyHandler"),
+            // These modes are fulfilled by either reaching the content-length or
+            // receiving an end chunk delimiter.
+            BodyMode::LengthDelimited(_) | BodyMode::Chunked => call.can_proceed(),
+            // This mode can only end once remote closes
+            BodyMode::CloseDelimited => false,
         }
     }
 
