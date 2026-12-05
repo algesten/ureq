@@ -24,7 +24,8 @@ pub(crate) mod native_tls;
 pub enum TlsProvider {
     /// [Rustls](https://crates.io/crates/rustls) with the
     /// [process-wide default cryptographic backend](https://docs.rs/rustls/latest/rustls/crypto/struct.CryptoProvider.html#method.install_default),
-    /// or `aws-lc-rs` when the `rustls` feature is enabled and no process-wide default is set.
+    /// or [AWS-LC](https://crates.io/crates/aws-lc-rs) when the `rustls` feature is enabled
+    /// and no process-wide default is set.
     ///
     /// Requires the feature flag **rustls**.
     ///

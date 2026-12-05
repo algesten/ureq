@@ -143,15 +143,15 @@ fn build_config(tls_config: &TlsConfig) -> Result<CachedRustlConfig, Error> {
         .rustls_crypto_provider
         .clone()
         .or(rustls::crypto::CryptoProvider::get_default().cloned())
-        .unwrap_or_else(default_provider);
+        .unwrap_or_else(aws_lc_rs_if_enabled);
 
-    #[cfg(feature = "rustls")]
-    fn default_provider() -> Arc<CryptoProvider> {
+    #[cfg(feature = "_aws-lc-rs")]
+    fn aws_lc_rs_if_enabled() -> Arc<CryptoProvider> {
         Arc::new(rustls::crypto::aws_lc_rs::default_provider())
     }
 
-    #[cfg(not(feature = "rustls"))]
-    fn default_provider() -> Arc<CryptoProvider> {
+    #[cfg(not(feature = "_aws-lc-rs"))]
+    fn aws_lc_rs_if_enabled() -> Arc<CryptoProvider> {
         panic!(
             "No CryptoProvider for Rustls. Either enable feature `rustls`, or set process
             default using CryptoProvider::install_default(), or configure
