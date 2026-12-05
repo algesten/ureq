@@ -269,7 +269,10 @@ impl TlsConfigBuilder {
     /// * `Cargo.toml`
     ///
     /// ```text
-    /// ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+    /// ureq = { version = "3", default-features = false, features = [
+    ///     "rustls-no-provider",
+    ///     "rustls-webpki-roots",
+    /// ] }
     /// rustls = { version = "0.23", features = ["aws-lc-rs"] }
     /// ```
     ///
