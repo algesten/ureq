@@ -173,7 +173,7 @@ You can control them when including ureq as a dependency.
 The default enabled features are: **rustls** and **gzip**.
 
 * **rustls** enables the rustls TLS implementation. This is the default for the the crate level
-  convenience calls (`ureq::get` etc). It uses `aws-lc-rs` as the default cryptographic provider.
+  convenience calls (`ureq::get` etc). It currently uses `aws-lc-rs` as the TLS provider.
 * **native-tls** enables the native tls backend for TLS. Due to the risk of diamond dependencies
   accidentally switching on an unwanted TLS implementation, `native-tls` is never picked up as
   a default or used by the crate level convenience calls (`ureq::get` etc) – it must be configured
@@ -210,7 +210,8 @@ These features are unstable and might change in a minor version.
 ### rustls
 
 By default, ureq uses the [`rustls` crate] with the `aws-lc-rs` cryptographic provider.
-It prefers hybrid post-quantum key exchange when the server supports it.
+For post-quantum cryptography (PQC), it prefers hybrid key exchange
+when the server supports it.
 An agent-specific provider takes precedence, followed by any process-wide [default provider].
 The provider bundled by the `rustls` feature may change in a minor release.
 
