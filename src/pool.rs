@@ -2,10 +2,9 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, Weak};
 use std::{fmt, io, mem};
 
-use http::Uri;
 use http::uri::{Authority, Scheme};
+use http::Uri;
 
-use crate::Error;
 use crate::config::Config;
 use crate::http;
 use crate::proxy::Proxy;
@@ -13,6 +12,7 @@ use crate::transport::time::{Duration, Instant};
 use crate::transport::{Buffers, ConnectionDetails, Connector, NextTimeout};
 use crate::transport::{RegisterShutdown, ShutdownHandle, Transport};
 use crate::util::DebugAuthority;
+use crate::Error;
 
 pub(crate) struct ConnectionPool {
     connector: Box<dyn Connector<Out = Box<dyn Transport>>>,
@@ -397,9 +397,9 @@ impl fmt::Debug for Connection {
 impl fmt::Debug for PoolKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PoolKey")
-            .field("scheme", &self.0.0)
-            .field("authority", &DebugAuthority(&self.0.1))
-            .field("proxy", &self.0.2)
+            .field("scheme", &self.0 .0)
+            .field("authority", &DebugAuthority(&self.0 .1))
+            .field("proxy", &self.0 .2)
             .finish()
     }
 }
@@ -480,14 +480,34 @@ mod test {
         drop(res);
         assert_eq!(agent.pool_count(), 0);
     }
+
+    #[test]
+    fn close_delimited_body_survives_partial_read() {
+        use crate::transport::set_handler;
+        use std::io::Read;
+
+        set_handler("/until-close", 200, &[("connection", "close")], b"hello");
+        let agent = crate::Agent::new_with_defaults();
+        let mut res = agent
+            .get("https://example.test/until-close")
+            .call()
+            .unwrap();
+        let mut reader = res.body_mut().as_reader();
+        let mut first = [0; 1];
+        reader.read_exact(&mut first).unwrap();
+        let mut rest = [0; 4];
+        reader.read_exact(&mut rest).unwrap();
+        assert_eq!(&first, b"h");
+        assert_eq!(&rest, b"ello");
+    }
 }
 
 #[cfg(test)]
 mod config_pooling_tests {
     use super::*;
-    use crate::Agent;
     use crate::transport::LazyBuffers;
     use crate::unversioned::resolver::DefaultResolver;
+    use crate::Agent;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[derive(Debug)]
@@ -679,10 +699,10 @@ mod config_pooling_tests {
 #[cfg(test)]
 mod shutdown_registry_tests {
     use super::*;
-    use crate::Agent;
     use crate::config::RequestLevelConfig;
-    use crate::transport::{TcpConnector, boxed_connector};
+    use crate::transport::{boxed_connector, TcpConnector};
     use crate::unversioned::resolver::DefaultResolver;
+    use crate::Agent;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     #[derive(Debug, Default)]
