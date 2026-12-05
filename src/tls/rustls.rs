@@ -137,25 +137,25 @@ impl RustlsConnector {
 fn build_config(tls_config: &TlsConfig) -> Result<CachedRustlConfig, Error> {
     // 1. Prefer provider set by TlsConfig.
     // 2. Use process wide default set in rustls library.
-    // 3. Pick ring, if it is enabled (the default behavior).
+    // 3. Use aws-lc-rs when the rustls feature is enabled.
     // 4. Error (never pick up a default from feature flags alone).
     let provider = tls_config
         .rustls_crypto_provider
         .clone()
         .or(rustls::crypto::CryptoProvider::get_default().cloned())
-        .unwrap_or_else(ring_if_enabled);
+        .unwrap_or_else(aws_lc_rs_if_enabled);
 
-    #[cfg(feature = "_ring")]
-    fn ring_if_enabled() -> Arc<CryptoProvider> {
-        Arc::new(rustls::crypto::ring::default_provider())
+    #[cfg(feature = "_aws-lc-rs")]
+    fn aws_lc_rs_if_enabled() -> Arc<CryptoProvider> {
+        Arc::new(rustls::crypto::aws_lc_rs::default_provider())
     }
 
-    #[cfg(not(feature = "_ring"))]
-    fn ring_if_enabled() -> Arc<CryptoProvider> {
+    #[cfg(not(feature = "_aws-lc-rs"))]
+    fn aws_lc_rs_if_enabled() -> Arc<CryptoProvider> {
         panic!(
             "No CryptoProvider for Rustls. Either enable feature `rustls`, or set process
-            default using CryptoProvider::set_default(), or configure
-            TlsConfig::rustls_crypto_provider()"
+            default using CryptoProvider::install_default(), or configure
+            TlsConfigBuilder::unversioned_rustls_crypto_provider()"
         );
     }
 
