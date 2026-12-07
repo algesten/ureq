@@ -68,6 +68,8 @@ jobs:
         with:
           toolchain: ${{ matrix.rust }}
       - uses: Swatinem/rust-cache@v2
+      - name: Test default TLS key exchange
+        run: cargo test --test default_tls
       - name: Build 1
         run: cargo +${{steps.toolchain.outputs.name}} build --all-features
       - name: Build 2

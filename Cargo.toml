@@ -1,6 +1,6 @@
 [package]
 name = "ureq"
-version = "3.5.2"
+version = "3.6.0"
 authors = ["Martin Algesten <martin@algesten.se>", "Jacob Hoffman-Andrews <ureq@hoffman-andrews.com>"]
 description = "Simple, safe HTTP client"
 license = "MIT OR Apache-2.0"
@@ -22,7 +22,7 @@ default = ["rustls", "gzip"]
 
 ######## SUPPORTED FEATURES
 
-rustls = ["rustls-no-provider", "_ring", "rustls-webpki-roots"]
+rustls = ["rustls-no-provider", "_aws-lc-rs", "rustls-webpki-roots"]
 native-tls = ["native-tls-no-default", "dep:der", "_tls", "native-tls-webpki-roots"]
 platform-verifier = ["dep:rustls-platform-verifier"]
 socks-proxy = []
@@ -39,9 +39,7 @@ native-tls-webpki-roots = ["dep:webpki-root-certs"]
 ######## UNSTABLE FEATURES.
 # Might be removed or changed in a minor version.
 
-# Rustls CryptoProviders are not picked up from feature flags alone. They must be
-# configured on Agent. This feature flag makes it possible to compile ureq with
-# rustls, but without ring.
+# Use an agent-specific or process-wide Rustls CryptoProvider.
 # When webpki-roots is disabled you have to enable `platform-verifier` or provide root
 # certs manually.
 rustls-no-provider = ["dep:rustls", "_tls", "_rustls"]
@@ -55,9 +53,7 @@ vendored = ["native-tls?/vendored"]
 
 ######## INTERNAL FEATURES. DO NOT USE.
 
-# Ring has a higher chance of compiling cleanly without additional developer environment.
-# Supported as long as rustls supports this.
-_ring = ["rustls?/ring"]
+_aws-lc-rs = ["rustls?/aws-lc-rs"]
 _url = ["dep:url"]
 _tls = ["dep:rustls-pki-types"]
 _test = []
@@ -67,7 +63,7 @@ _doc = ["rustls?/aws-lc-rs"]
 [dependencies]
 # default-features=false to get without simd-unsafe
 base64 = { version = "0.23.1", default-features = false, features = ["std"] }
-ureq-proto = { version = "0.7.1", default-features = false, features = ["client"] }
+ureq-proto = { version = "0.7.2", default-features = false, features = ["client"] }
 # ureq-proto = { path = "../ureq-proto", default-features = false, features = ["client"] }
 log = "0.4.25"
 utf8-zero = "0.8.1"
@@ -79,7 +75,7 @@ rustls-platform-verifier = { version = "0.7.0", optional = true, default-feature
 webpki-roots = { version = "1.0.10", optional = true, default-features = false }
 webpki-root-certs = { version = "1.0.10", optional = true, default-features = false }
 
-rustls = { version = "0.23.46", optional = true, default-features = false, features = ["logging", "std", "tls12"] }
+rustls = { version = "0.23.48", optional = true, default-features = false, features = ["logging", "std", "tls12"] }
 native-tls = { version = "0.2.14", optional = true, default-features = false }
 der = { version = "0.8.0", optional = true, default-features = false, features = ["pem", "std"] }
 
@@ -107,8 +103,8 @@ env_logger = "0.11.7"
 auto-args = "0.3.0"
 serde = { version = "1.0.204", features = ["std", "derive"] }
 assert_no_alloc = { version = "1.1.2", default-features = false }
-# Enable aws-lc-rs for tests so we can demonstrate using ureq without compiling ring.
-rustls = { version = "0.23.46", features = ["aws-lc-rs"] }
+# Enable aws-lc-rs for tests of explicit crypto provider configuration.
+rustls = { version = "0.23.48", default-features = false, features = ["std", "aws-lc-rs"] }
 
 [[example]]
 name = "cureq"

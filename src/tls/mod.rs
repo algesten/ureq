@@ -24,7 +24,8 @@ pub(crate) mod native_tls;
 pub enum TlsProvider {
     /// [Rustls](https://crates.io/crates/rustls) with the
     /// [process-wide default cryptographic backend](https://docs.rs/rustls/latest/rustls/crypto/struct.CryptoProvider.html#method.install_default),
-    /// or [Ring](https://crates.io/crates/ring) if no process-wide default is set.
+    /// or [AWS-LC](https://crates.io/crates/aws-lc-rs) when the `rustls` feature is enabled
+    /// and no process-wide default is set.
     ///
     /// Requires the feature flag **rustls**.
     ///
@@ -259,17 +260,20 @@ impl TlsConfigBuilder {
     ///
     /// This requires either feature **rustls** or **rustls-no-provider**, you probably
     /// want the latter when configuring an explicit crypto provider since
-    /// **rustls** compiles with `ring`, while **rustls-no-provider** does not.
+    /// **rustls** bundles `aws-lc-rs`.
     ///
     /// # Example
     ///
     /// This example uses `aws-lc-rs` for the [`Agent`][crate::Agent]. The following
-    /// depdendencies would compile ureq without `ring` and only aws-lc-rs.
+    /// dependencies enable `aws-lc-rs` and the bundled root certificates.
     ///
     /// * `Cargo.toml`
     ///
     /// ```text
-    /// ureq = { version = "3", default-features = false, features = ["rustls-no-provider"] }
+    /// ureq = { version = "3", default-features = false, features = [
+    ///     "rustls-no-provider",
+    ///     "rustls-webpki-roots",
+    /// ] }
     /// rustls = { version = "0.23", features = ["aws-lc-rs"] }
     /// ```
     ///

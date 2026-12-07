@@ -177,7 +177,7 @@
 //! The default enabled features are: **rustls** and **gzip**.
 //!
 //! * **rustls** enables the rustls TLS implementation. This is the default for the the crate level
-//!   convenience calls (`ureq::get` etc). It currently uses `ring` as the TLS provider.
+//!   convenience calls (`ureq::get` etc). It currently uses `aws-lc-rs` as the TLS provider.
 //! * **native-tls** enables the native tls backend for TLS. Due to the risk of diamond dependencies
 //!   accidentally switching on an unwanted TLS implementation, `native-tls` is never picked up as
 //!   a default or used by the crate level convenience calls (`ureq::get` etc) – it must be configured
@@ -201,9 +201,8 @@
 //!
 //! These features are unstable and might change in a minor version.
 //!
-//! * **rustls-no-provider** Enables rustls, but does not enable webpki and any [`CryptoProvider`] such as `ring`.
-//!   Root certs and providers other than the default (currently `ring`) are never picked up from feature flags alone.
-//!   They must be configured on the agent.
+//! * **rustls-no-provider** Enables rustls without bundled root certificates or a [`CryptoProvider`].
+//!   Configure root certificates and select a cryptographic provider explicitly.
 //!
 //! * **native-tls-no-default** Enables native-tls, but does not enable webpki.
 //!   Root certs are never picked up from feature flags alone. They must be configured on the agent.
@@ -214,12 +213,13 @@
 //!
 //! ## rustls
 //!
-//! By default, ureq uses [`rustls` crate] with the `ring` cryptographic provider.
-//! As of Sep 2024, the `ring` provider has a higher chance of compiling successfully. If the user
-//! installs another process [default provider], that choice is respected.
+//! By default, ureq uses the [`rustls` crate] with the `aws-lc-rs` cryptographic provider.
+//! For post-quantum cryptography (PQC), it prefers hybrid key exchange
+//! when the server supports it.
+//! An agent-specific provider takes precedence, followed by any process-wide [default provider].
+//! The provider bundled by the `rustls` feature may change in a minor release.
 //!
-//! ureq does not guarantee to default to ring indefinitely. `rustls` as a feature flag will always
-//! work, but the specific crypto backend might change in a minor version.
+//! See the [AWS-LC build requirements] for platform-specific tooling.
 //!
 //! ```
 //! # #[cfg(feature = "rustls")]
@@ -229,13 +229,13 @@
 //! # } Ok::<_, ureq::Error>(())
 //! ```
 //!
-//! ### rustls without ring
+//! ### Selecting a rustls cryptographic provider
 //!
-//! ureq never changes TLS backend from feature flags alone. It is possible to compile ureq
-//! without ring, but it requires specific feature flags and configuring the [`Agent`].
-//!
-//! Since rustls is not semver 1.x, this requires non-semver-guaranteed API. I.e. ureq might
-//! change this behavior without a major version bump.
+//! Disable ureq's default features and enable `rustls-no-provider` to select a different
+//! provider, such as `ring`. Enable `rustls-webpki-roots` for the bundled root certificates
+//! and `gzip` to retain gzip support. Enable your chosen provider on your own `rustls`
+//! dependency and install it as the process-wide [default provider] at application startup,
+//! or configure it on the agent.
 //!
 //! Read more at [`TlsConfigBuilder::unversioned_rustls_crypto_provider`][crate::tls::TlsConfigBuilder::unversioned_rustls_crypto_provider].
 //!
@@ -505,7 +505,7 @@
 //! ## Breaking changes in dependencies
 //!
 //! ureq relies on non-semver 1.x crates such as `rustls` and `native-tls`. Some scenarios, such
-//! as configuring `rustls` to not use `ring`, a user of ureq might need to interact with these
+//! as selecting a custom rustls cryptographic provider, a user of ureq might need to interact with these
 //! crates directly instead of going via ureq's provided API.
 //!
 //! Such changes can break when ureq updates dependencies. This is not considered a breaking change
@@ -530,6 +530,7 @@
 //! [`SOCKS4`]: https://en.wikipedia.org/wiki/SOCKS#SOCKS4
 //! [`SOCKS5`]: https://en.wikipedia.org/wiki/SOCKS#SOCKS5
 //! [`rustls` crate]: https://crates.io/crates/rustls
+//! [AWS-LC build requirements]: https://aws.github.io/aws-lc-rs/requirements/index.html
 //! [default provider]: https://docs.rs/rustls/latest/rustls/crypto/struct.CryptoProvider.html#method.install_default
 //! [`native-tls`]: https://crates.io/crates/native-tls
 //! [rustls-platform-verifier]: https://crates.io/crates/rustls-platform-verifier
@@ -1301,7 +1302,7 @@ pub(crate) mod test {
     }
 
     #[test]
-    #[cfg(all(feature = "_test", feature = "_ring"))]
+    #[cfg(all(feature = "_test", feature = "_aws-lc-rs"))]
     fn https_connect_proxy_to_https_target() {
         init_test_log();
 

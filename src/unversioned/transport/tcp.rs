@@ -271,6 +271,17 @@ fn maybe_update_timeout(
     Ok(())
 }
 
+/// Whether the OS may refuse a socket timeout change on a reset connection.
+///
+/// All Apple platforms share the XNU socket layer that does this.
+const TOLERATES_REJECTED_TIMEOUT_UPDATE: bool = cfg!(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "tvos",
+    target_os = "watchos",
+    target_os = "visionos"
+));
+
 fn update_timeout(
     previous: &mut Option<Duration>,
     timeout: Option<Duration>,
@@ -278,10 +289,11 @@ fn update_timeout(
 ) -> io::Result<()> {
     match set_timeout() {
         Ok(()) => *previous = timeout,
-        // macOS can reject timeout changes after the peer closes with unread
-        // request data. The response may still be readable: let I/O report the
-        // outcome instead. Leave the cache unchanged since the setter failed.
-        Err(e) if cfg!(target_os = "macos") && e.kind() == io::ErrorKind::InvalidInput => {}
+        // Apple systems (XNU) can reject timeout changes after the peer closes
+        // with unread request data. The response may still be readable: let
+        // I/O report the outcome instead. Leave the cache unchanged since the
+        // setter failed.
+        Err(e) if TOLERATES_REJECTED_TIMEOUT_UPDATE && e.kind() == io::ErrorKind::InvalidInput => {}
         Err(e) => return Err(e),
     }
     Ok(())
@@ -415,13 +427,22 @@ mod test {
     }
 
     #[test]
-    fn invalid_timeout_update_is_tolerated_only_on_macos() {
+    fn rejected_timeout_update_allowance_covers_apple_systems() {
+        // Every Apple target (macOS, iOS, tvOS, watchOS, visionOS) is covered.
+        assert_eq!(
+            TOLERATES_REJECTED_TIMEOUT_UPDATE,
+            cfg!(target_vendor = "apple")
+        );
+    }
+
+    #[test]
+    fn invalid_timeout_update_is_tolerated_only_on_apple_systems() {
         for initial in [None, Some(Duration::from_secs(5))] {
             let mut previous = initial;
             let result = update_timeout(&mut previous, Some(Duration::from_secs(2)), || {
                 Err(io::ErrorKind::InvalidInput.into())
             });
-            if cfg!(target_os = "macos") {
+            if cfg!(target_vendor = "apple") {
                 result.unwrap();
             } else {
                 assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
