@@ -1287,6 +1287,29 @@ pub(crate) mod test {
 
     #[test]
     #[cfg(feature = "_test")]
+    fn http_forward_proxy() {
+        use crate::transport::set_handler_cb;
+
+        init_test_log();
+
+        let target = "http://example.test:8080/get?q=1";
+        set_handler_cb("forward-proxy.test", 200, &[], b"forwarded", move |req| {
+            assert_eq!(req.method(), http::Method::GET);
+            assert_eq!(req.uri(), target);
+        });
+
+        let proxy = Proxy::new("http://forward-proxy.test:1234").unwrap();
+        let agent = Agent::config_builder()
+            .proxy(Some(proxy))
+            .build()
+            .new_agent();
+
+        let mut res = agent.get(target).call().unwrap();
+        assert_eq!(res.body_mut().read_to_string().unwrap(), "forwarded");
+    }
+
+    #[test]
+    #[cfg(feature = "_test")]
     fn http_connect_proxy() {
         init_test_log();
 
