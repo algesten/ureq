@@ -335,6 +335,7 @@ fn add_headers(
     let has_header_accept_enc = headers.has_accept_encoding();
     let has_header_ua = headers.has_user_agent();
     let has_header_accept = headers.has_accept();
+
     #[cfg(not(feature = "cookies"))]
     {
         let _ = agent;
