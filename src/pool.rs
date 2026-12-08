@@ -639,6 +639,34 @@ mod config_pooling_tests {
     }
 
     #[test]
+    fn forwarded_and_direct_connections_to_same_authority_do_not_share_pool() {
+        let proxy = crate::Proxy::builder(crate::ProxyProtocol::Http)
+            .host("127.0.0.1")
+            .port(8080)
+            .no_proxy("127.0.0.1")
+            .build()
+            .unwrap();
+        let config = Agent::config_builder().proxy(Some(proxy)).build();
+        let agent = agent(config);
+
+        let request = |uri| {
+            agent
+                .get(uri)
+                .call()
+                .unwrap()
+                .body_mut()
+                .read_to_string()
+                .unwrap()
+        };
+        let forwarded = "http://forwarded.test/";
+        let direct = "http://127.0.0.1:8080/";
+        assert_eq!(request(forwarded), "1");
+        assert_eq!(request(direct), "2");
+        assert_eq!(request(forwarded), "1");
+        assert_eq!(request(direct), "2");
+    }
+
+    #[test]
     fn request_settings_preserve_pooling() {
         let base = Agent::config_builder().proxy(None).build();
         let agent = agent(base.clone());
