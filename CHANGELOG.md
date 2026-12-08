@@ -1,6 +1,6 @@
 # Unreleased
 
-  * Forward plain-HTTP requests through HTTP(S) proxies instead of CONNECT; use ProxyBuilder::force_tunnel(true) to tunnel all requests as before (changed default) #1242
+  * Forward plain HTTP via HTTP(S) proxies by default. Use `force_tunnel(true)` to keep using CONNECT #1242
 
 # 3.6.0
 

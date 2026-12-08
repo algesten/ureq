@@ -82,6 +82,9 @@ impl<In: Transport> Connector<In> for ConnectProxyConnector {
         };
 
         let transport = (details.run_connector)(&proxy_details)?;
+        if proxy_details.needs_tls() && !transport.is_tls() {
+            return Err(Error::TlsRequired);
+        }
 
         // unwrap is ok because connect_proxy_uri() above checks it.
         let proxy = details.config.proxy().unwrap();

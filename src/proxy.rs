@@ -93,7 +93,8 @@ impl ProxyProtocol {
 ///
 /// # DNS Resolution
 ///
-/// The `resolve_target` setting controls where DNS resolution happens:
+/// For forwarded HTTP requests, the proxy always resolves the target.
+/// For tunneled requests, `resolve_target` controls where DNS resolution happens:
 ///
 /// * When `true`: DNS resolution happens locally before connecting to the proxy.
 ///   The resolved IP address is sent to the proxy.

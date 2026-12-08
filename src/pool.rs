@@ -230,7 +230,8 @@ impl Connection {
     }
 }
 
-/// The pool key is the Scheme, Authority from the uri and the Proxy setting
+/// Forwarded requests share connections by proxy. Other connections are keyed
+/// by the destination scheme and authority and the proxy setting.
 ///
 ///
 /// ```notrust
@@ -248,18 +249,25 @@ struct PoolKey(Arc<PoolKeyInner>);
 
 impl PoolKey {
     fn new(uri: &Uri, proxy: Option<&Proxy>) -> Self {
-        let inner = PoolKeyInner(
-            uri.scheme().expect("uri with scheme").clone(),
-            uri.authority().expect("uri with authority").clone(),
-            proxy.cloned(),
-        );
+        let inner = PoolKeyInner::Destination {
+            scheme: uri.scheme().expect("uri with scheme").clone(),
+            authority: uri.authority().expect("uri with authority").clone(),
+            proxy: proxy.cloned(),
+        };
 
         PoolKey(Arc::new(inner))
     }
 }
 
 #[derive(PartialEq, Eq)]
-struct PoolKeyInner(Scheme, Authority, Option<Proxy>);
+enum PoolKeyInner {
+    Destination {
+        scheme: Scheme,
+        authority: Authority,
+        proxy: Option<Proxy>,
+    },
+    ForwardProxy(Proxy),
+}
 
 #[derive(Debug)]
 struct Pool {
@@ -396,27 +404,28 @@ impl fmt::Debug for Connection {
 
 impl fmt::Debug for PoolKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PoolKey")
-            .field("scheme", &self.0.0)
-            .field("authority", &DebugAuthority(&self.0.1))
-            .field("proxy", &self.0.2)
-            .finish()
+        match self.0.as_ref() {
+            PoolKeyInner::Destination {
+                scheme,
+                authority,
+                proxy,
+            } => f
+                .debug_struct("PoolKey")
+                .field("scheme", scheme)
+                .field("authority", &DebugAuthority(authority))
+                .field("proxy", proxy)
+                .finish(),
+            PoolKeyInner::ForwardProxy(proxy) => {
+                f.debug_tuple("PoolKey::ForwardProxy").field(proxy).finish()
+            }
+        }
     }
 }
 
 impl<'a, 'b> From<&'a ConnectionDetails<'b>> for PoolKey {
     fn from(details: &'a ConnectionDetails) -> Self {
-        // Forwarded plain-HTTP requests go to the proxy whatever the target host, so
-        // key on the proxy's authority to reuse one proxy connection across targets.
         if let Some(proxy) = details.config.forward_proxy(details.uri) {
-            let scheme = details.uri.scheme().expect("uri with scheme").clone();
-            let authority = proxy
-                .uri()
-                .authority()
-                .expect("proxy with authority")
-                .clone();
-            let inner = PoolKeyInner(scheme, authority, Some(proxy.clone()));
-            return PoolKey(Arc::new(inner));
+            return PoolKey(Arc::new(PoolKeyInner::ForwardProxy(proxy.clone())));
         }
         PoolKey::new(details.uri, details.config.proxy())
     }
