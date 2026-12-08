@@ -261,12 +261,13 @@ impl Config {
 
     /// The proxy to forward this request to in absolute-form, instead of tunnelling.
     ///
-    /// This is the single decision point for forwarding plain HTTP via a CONNECT-type proxy.
+    /// This is the single decision point for forwarding plain HTTP via an http(s) proxy,
+    /// unless the proxy has `force_tunnel` set.
     pub(crate) fn forward_proxy(&self, uri: &Uri) -> Option<&Proxy> {
         let proxy = self.proxy.as_ref()?;
 
         let forward = proxy.protocol().is_connect()
-            && proxy.forward_http()
+            && !proxy.force_tunnel()
             && uri.scheme() == Some(&Scheme::HTTP)
             && !proxy.is_no_proxy(uri);
 

@@ -410,7 +410,7 @@ To precisely configure the behavior use [`Body::with_config()`].
 
 ## Proxying
 
-ureq supports two kinds of proxies,  [`HTTP`] ([`CONNECT`]), [`SOCKS4`]/[`SOCKS5`],
+ureq supports two kinds of proxies,  [`HTTP`] (forwarding plain HTTP, [`CONNECT`] for the rest), [`SOCKS4`]/[`SOCKS5`],
 the former is always available while the latter must be enabled using the feature
 **socks-proxy**.
 
@@ -429,7 +429,7 @@ suffixes (`*.example.com`), dot suffixes (`.example.com`), and match-all (`*`).
 
 ```rust
 use ureq::{Agent, Proxy};
-// Configure an http connect proxy.
+// Configure an http proxy.
 let proxy = Proxy::new("http://user:password@cool.proxy:9090")?;
 let agent: Agent = Agent::config_builder()
     .proxy(Some(proxy))

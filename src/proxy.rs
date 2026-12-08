@@ -18,11 +18,11 @@ const REGISTRY_PATH: &str = r#"Software\Microsoft\Windows\CurrentVersion\Interne
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[non_exhaustive]
 pub enum ProxyProtocol {
-    /// HTTP proxy: CONNECT tunnel, or forwarding of plain-HTTP requests
-    /// with [`ProxyBuilder::forward_http()`]
+    /// HTTP proxy: plain-HTTP requests are forwarded, others use a CONNECT tunnel
+    /// (see [`ProxyBuilder::force_tunnel()`])
     Http,
-    /// HTTPS proxy: CONNECT tunnel, or forwarding of plain-HTTP requests
-    /// with [`ProxyBuilder::forward_http()`]
+    /// HTTPS proxy: plain-HTTP requests are forwarded, others use a CONNECT tunnel
+    /// (see [`ProxyBuilder::force_tunnel()`])
     Https,
     /// A SOCKS4 proxy
     Socks4,
@@ -85,9 +85,11 @@ impl ProxyProtocol {
 ///
 /// # Forwarding plain HTTP
 ///
-/// By default `http` and `https` proxies get a CONNECT tunnel for every target. With
-/// [`ProxyBuilder::forward_http()`], requests to `http://` targets are instead sent to the
-/// proxy with the full URL as request target; `https://` targets are still tunnelled.
+/// By default, requests to `http://` targets are sent to an `http` or `https` proxy with the
+/// full URL as request target (absolute-form, RFC 9112 section 3.2.2), and `https://`
+/// targets are tunnelled with CONNECT. This also applies to proxies created with
+/// [`Proxy::new()`] or [`Proxy::try_from_env()`]. With [`ProxyBuilder::force_tunnel()`] every
+/// request is tunnelled with CONNECT, as ureq 3.0 to 3.6 did. SOCKS proxies are not affected.
 ///
 /// # DNS Resolution
 ///
@@ -138,7 +140,7 @@ struct ProxyInner {
     from_env: bool,
     resolve_target: bool,
     no_proxy: Option<NoProxy>,
-    forward_http: bool,
+    force_tunnel: bool,
 }
 
 impl Proxy {
@@ -181,7 +183,7 @@ impl Proxy {
             password: None,
             resolve_target: p.default_resolve_target(),
             no_proxy: None,
-            forward_http: false,
+            force_tunnel: false,
         }
     }
 
@@ -190,7 +192,7 @@ impl Proxy {
         no_proxy: Option<NoProxy>,
         from_env: bool,
         resolve_target: Option<bool>,
-        forward_http: bool,
+        force_tunnel: bool,
     ) -> Result<Self, Error> {
         let mut uri = proxy.parse::<Uri>().or(Err(Error::InvalidProxyUrl))?;
 
@@ -221,7 +223,7 @@ impl Proxy {
             from_env,
             resolve_target,
             no_proxy,
-            forward_http,
+            force_tunnel,
         };
 
         Ok(Self {
@@ -346,11 +348,11 @@ impl Proxy {
         self.inner.resolve_target
     }
 
-    /// Whether plain-HTTP requests are forwarded to the proxy instead of tunnelled.
+    /// Whether every request is tunnelled with CONNECT, instead of forwarding plain HTTP.
     ///
-    /// See [`ProxyBuilder::forward_http()`]. Defaults to `false`.
-    pub fn forward_http(&self) -> bool {
-        self.inner.forward_http
+    /// See [`ProxyBuilder::force_tunnel()`]. Defaults to `false`.
+    pub fn force_tunnel(&self) -> bool {
+        self.inner.force_tunnel
     }
 
     /// The Basic `Proxy-Authorization` header value, if credentials are set.
@@ -406,7 +408,7 @@ pub struct ProxyBuilder {
     password: Option<String>,
     resolve_target: bool,
     no_proxy: Option<NoProxy>,
-    forward_http: bool,
+    force_tunnel: bool,
 }
 
 impl ProxyBuilder {
@@ -461,24 +463,26 @@ impl ProxyBuilder {
         self
     }
 
-    /// Forward plain-HTTP requests to the proxy instead of tunnelling them.
+    /// Tunnel every request with CONNECT, instead of forwarding plain HTTP.
     ///
-    /// When `true` and the proxy is `http` or `https`, requests to `http://` targets are
-    /// sent to the proxy with the full URL as request target (absolute-form, RFC 9112
-    /// section 3.2.2) instead of through a CONNECT tunnel. `https://` targets are still
-    /// tunnelled with CONNECT. Ignored for SOCKS proxies.
+    /// By default, requests to `http://` targets are sent to an `http` or `https` proxy
+    /// with the full URL as request target (absolute-form, RFC 9112 section 3.2.2), and
+    /// `https://` targets are tunnelled with CONNECT. A proxy from [`Proxy::new()`] or
+    /// [`Proxy::try_from_env()`] forwards too. When `true`, all requests are tunnelled
+    /// with CONNECT, as ureq 3.0 to 3.6 did. Ignored for SOCKS proxies.
     ///
     /// The proxy resolves the target of a forwarded request, whatever
     /// [`resolve_target()`](Self::resolve_target) says.
     ///
-    /// The proxy's own answers, such as `407 Proxy Authentication Required`, `403` or
-    /// `502`, then come back as ordinary responses (so [`Error::StatusCode`] when
+    /// For forwarded requests, the proxy's own answers, such as
+    /// `407 Proxy Authentication Required`, `403` or `502`, come back as ordinary
+    /// responses (so [`Error::StatusCode`] when
     /// [`http_status_as_error`](crate::config::ConfigBuilder::http_status_as_error) is on)
-    /// rather than [`Error::ConnectProxyFailed`].
+    /// rather than [`Error::ConnectProxyFailed`] as for tunnelled requests.
     ///
     /// Defaults to `false`.
-    pub fn forward_http(mut self, v: bool) -> Self {
-        self.forward_http = v;
+    pub fn force_tunnel(mut self, v: bool) -> Self {
+        self.force_tunnel = v;
         self
     }
 
@@ -539,7 +543,7 @@ impl ProxyBuilder {
             self.no_proxy,
             false,
             Some(self.resolve_target),
-            self.forward_http,
+            self.force_tunnel,
         )
     }
 }
@@ -747,26 +751,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn forward_http_defaults_to_false() {
-        assert!(!Proxy::new("http://localhost").unwrap().forward_http());
+    fn force_tunnel_defaults_to_false() {
+        assert!(!Proxy::new("http://localhost").unwrap().force_tunnel());
         let builder = Proxy::builder(ProxyProtocol::Http);
-        assert!(!builder.build().unwrap().forward_http());
+        assert!(!builder.build().unwrap().force_tunnel());
     }
 
     #[test]
-    fn forward_http_setter() {
+    fn force_tunnel_setter() {
         let proxy = Proxy::builder(ProxyProtocol::Http)
-            .forward_http(true)
+            .force_tunnel(true)
             .build()
             .unwrap();
-        assert!(proxy.forward_http());
+        assert!(proxy.force_tunnel());
     }
 
     #[test]
-    fn forward_http_is_part_of_equality() {
+    fn force_tunnel_is_part_of_equality() {
         let off = Proxy::builder(ProxyProtocol::Http).build().unwrap();
         let on = Proxy::builder(ProxyProtocol::Http)
-            .forward_http(true)
+            .force_tunnel(true)
             .build()
             .unwrap();
         assert_ne!(off, on);

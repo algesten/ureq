@@ -424,7 +424,7 @@
 //!
 //! # Proxying
 //!
-//! ureq supports two kinds of proxies,  [`HTTP`] ([`CONNECT`]), [`SOCKS4`]/[`SOCKS5`],
+//! ureq supports two kinds of proxies,  [`HTTP`] (forwarding plain HTTP, [`CONNECT`] for the rest), [`SOCKS4`]/[`SOCKS5`],
 //! the former is always available while the latter must be enabled using the feature
 //! **socks-proxy**.
 //!
@@ -444,7 +444,7 @@
 //! ```rust
 //! use ureq::{Agent, Proxy};
 //! # fn no_run() -> std::result::Result<(), ureq::Error> {
-//! // Configure an http connect proxy.
+//! // Configure an http proxy.
 //! let proxy = Proxy::new("http://user:password@cool.proxy:9090")?;
 //! let agent: Agent = Agent::config_builder()
 //!     .proxy(Some(proxy))
@@ -1290,7 +1290,12 @@ pub(crate) mod test {
     fn http_connect_proxy() {
         init_test_log();
 
-        let proxy = Proxy::new("http://my_proxy:1234/connect-proxy").unwrap();
+        let proxy = Proxy::builder(ProxyProtocol::Http)
+            .host("connect-proxy")
+            .port(1234)
+            .force_tunnel(true)
+            .build()
+            .unwrap();
 
         let agent = Agent::config_builder()
             .proxy(Some(proxy))

@@ -71,13 +71,13 @@ fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
     })
 }
 
-fn proxy(address: SocketAddr, forward: bool) -> Proxy {
+fn proxy(address: SocketAddr, force_tunnel: bool) -> Proxy {
     Proxy::builder(ProxyProtocol::Http)
         .host("127.0.0.1")
         .port(address.port())
         .username("user")
         .password("pass")
-        .forward_http(forward)
+        .force_tunnel(force_tunnel)
         .build()
         .unwrap()
 }
@@ -95,7 +95,7 @@ fn agent(proxy: Proxy) -> Agent {
 #[test]
 fn forwards_plain_http_in_absolute_form() {
     let (address, server) = proxy_server(vec![OK_HELLO]);
-    let agent = agent(proxy(address, true));
+    let agent = agent(proxy(address, false));
 
     let mut res = agent
         .get("http://target.test:8080/path?q=1")
@@ -118,9 +118,26 @@ fn forwards_plain_http_in_absolute_form() {
 }
 
 #[test]
+fn proxy_from_new_forwards_by_default() {
+    let (address, server) = proxy_server(vec![OK_HELLO]);
+    let proxy = Proxy::new(&format!("http://user:pass@127.0.0.1:{}", address.port())).unwrap();
+    let agent = agent(proxy);
+
+    let mut res = agent.get("http://target.test/x").call().unwrap();
+    assert_eq!(res.body_mut().read_to_string().unwrap(), "hello");
+
+    let requests = server.join().unwrap();
+    assert!(requests[0].starts_with("GET http://target.test/x HTTP/1.1\r\n"));
+    assert_eq!(
+        header(&requests[0], "proxy-authorization"),
+        Some("Basic dXNlcjpwYXNz")
+    );
+}
+
+#[test]
 fn keeps_userinfo_out_of_request_line() {
     let (address, server) = proxy_server(vec![OK_HELLO]);
-    let agent = agent(proxy(address, true));
+    let agent = agent(proxy(address, false));
 
     agent.get("http://u:p@target.test/").call().unwrap();
 
@@ -136,7 +153,7 @@ fn keeps_userinfo_out_of_request_line() {
 #[test]
 fn request_proxy_authorization_header_wins() {
     let (address, server) = proxy_server(vec![OK_HELLO]);
-    let agent = agent(proxy(address, true));
+    let agent = agent(proxy(address, false));
 
     agent
         .get("http://target.test/")
@@ -154,7 +171,7 @@ fn request_proxy_authorization_header_wins() {
 #[test]
 fn https_target_still_uses_connect() {
     let (address, server) = proxy_server(vec![FORBIDDEN]);
-    let agent = agent(proxy(address, true));
+    let agent = agent(proxy(address, false));
 
     let err = agent.get("https://target.test/").call().unwrap_err();
     assert!(matches!(err, Error::ConnectProxyFailed(_)), "{err:?}");
@@ -168,9 +185,9 @@ fn https_target_still_uses_connect() {
 }
 
 #[test]
-fn http_target_uses_connect_by_default() {
+fn force_tunnel_uses_connect_for_http_targets() {
     let (address, server) = proxy_server(vec![FORBIDDEN]);
-    let agent = agent(proxy(address, false));
+    let agent = agent(proxy(address, true));
 
     let err = agent.get("http://target.test/").call().unwrap_err();
     assert!(matches!(err, Error::ConnectProxyFailed(_)), "{err:?}");
@@ -187,7 +204,7 @@ fn http_target_uses_connect_by_default() {
 fn one_proxy_connection_serves_different_targets() {
     // The mock accepts a single connection: a second one would never be answered.
     let (address, server) = proxy_server(vec![OK_HELLO, OK_WORLD]);
-    let agent = agent(proxy(address, true));
+    let agent = agent(proxy(address, false));
 
     let mut res = agent.get("http://one.test/a").call().unwrap();
     assert_eq!(res.body_mut().read_to_string().unwrap(), "hello");
@@ -202,7 +219,7 @@ fn one_proxy_connection_serves_different_targets() {
 #[test]
 fn proxy_407_is_an_ordinary_status_error() {
     let (address, server) = proxy_server(vec![PROXY_AUTH_REQUIRED]);
-    let agent = agent(proxy(address, true));
+    let agent = agent(proxy(address, false));
 
     let err = agent.get("http://target.test/").call().unwrap_err();
     assert!(matches!(err, Error::StatusCode(407)), "{err:?}");
@@ -218,7 +235,6 @@ fn forwarding_leaves_target_resolution_to_the_proxy() {
         .host("127.0.0.1")
         .port(address.port())
         .resolve_target(true)
-        .forward_http(true)
         .build()
         .unwrap();
     let agent = agent(proxy);
@@ -237,7 +253,6 @@ fn no_proxy_target_bypasses_forwarding() {
     let proxy = Proxy::builder(ProxyProtocol::Http)
         .host("127.0.0.1")
         .port(1)
-        .forward_http(true)
         .no_proxy("127.0.0.1")
         .build()
         .unwrap();
@@ -265,7 +280,6 @@ fn redirect_does_not_carry_proxy_authorization() {
         .port(proxy_address.port())
         .username("user")
         .password("pass")
-        .forward_http(true)
         .no_proxy("127.0.0.1")
         .build()
         .unwrap();

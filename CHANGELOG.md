@@ -1,6 +1,6 @@
 # Unreleased
 
-  * Add ProxyBuilder::forward_http to send plain-HTTP requests to HTTP(S) proxies in absolute-form instead of CONNECT #1242
+  * Forward plain-HTTP requests through HTTP(S) proxies instead of CONNECT; use ProxyBuilder::force_tunnel(true) to tunnel all requests as before (changed default) #1242
 
 # 3.6.0
 

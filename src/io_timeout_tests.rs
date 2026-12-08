@@ -249,7 +249,14 @@ fn connect_proxy_negotiation_uses_both_limits() {
     use crate::unversioned::resolver::Resolver;
 
     let config = Agent::config_builder()
-        .proxy(Some(crate::Proxy::new("http://127.0.0.1:8080").unwrap()))
+        .proxy(Some(
+            crate::Proxy::builder(crate::ProxyProtocol::Http)
+                .host("127.0.0.1")
+                .port(8080)
+                .force_tunnel(true)
+                .build()
+                .unwrap(),
+        ))
         .build();
     let state = Arc::new(Mutex::new(State::default()));
     state

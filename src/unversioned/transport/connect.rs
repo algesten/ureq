@@ -281,7 +281,14 @@ mod test {
                 }));
                 let resolver = TimedResolver(state.clone(), dns_time);
                 let config = Agent::config_builder()
-                    .proxy(Some(crate::Proxy::new("http://127.0.0.1:8080").unwrap()))
+                    .proxy(Some(
+                        crate::Proxy::builder(crate::ProxyProtocol::Http)
+                            .host("127.0.0.1")
+                            .port(8080)
+                            .force_tunnel(true)
+                            .build()
+                            .unwrap(),
+                    ))
                     .build();
                 let uri = "http://example.test/".parse().unwrap();
                 let start = Instant::now();
