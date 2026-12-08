@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use http::Uri;
+use http::uri::Scheme;
 
 use crate::middleware::{Middleware, MiddlewareChain};
 use crate::{Agent, AsSendBody, Proxy, RequestBuilder};
@@ -258,6 +259,21 @@ impl Config {
         Some(proxy.uri())
     }
 
+    /// The proxy to forward this request to in absolute-form, instead of tunnelling.
+    ///
+    /// This is the single decision point for forwarding plain HTTP via an http(s) proxy,
+    /// unless the proxy has `force_tunnel` set.
+    pub(crate) fn forward_proxy(&self, uri: &Uri) -> Option<&Proxy> {
+        let proxy = self.proxy.as_ref()?;
+
+        let forward = proxy.protocol().is_connect()
+            && !proxy.force_tunnel()
+            && uri.scheme() == Some(&Scheme::HTTP)
+            && !proxy.is_no_proxy(uri);
+
+        forward.then_some(proxy)
+    }
+
     pub(crate) fn max_redirects_do_error(&self) -> bool {
         self.max_redirects > 0 && self.max_redirects_will_error
     }
@@ -474,6 +490,8 @@ impl Config {
     }
 
     /// Max number of idle pooled connections per host/port combo.
+    ///
+    /// Forwarded HTTP connections count toward the limit for their proxy.
     ///
     /// This setting has no effect when used per-request.
     ///
@@ -705,6 +723,8 @@ impl<Scope: private::ConfigScope> ConfigBuilder<Scope> {
     }
 
     /// Max number of idle pooled connections per host/port combo.
+    ///
+    /// Forwarded HTTP connections count toward the limit for their proxy.
     ///
     /// This setting has no effect when used per-request.
     ///

@@ -33,7 +33,7 @@ impl ConnectionPool {
         max_idle_age: Duration,
         use_pool: bool,
     ) -> Result<Connection, Error> {
-        let key = details.into();
+        let key = PoolKey::from(details);
 
         let mut pool = self.pool.lock().unwrap();
         if pool.closed {
@@ -230,7 +230,8 @@ impl Connection {
     }
 }
 
-/// The pool key is the Scheme, Authority from the uri and the Proxy setting
+/// Forwarded requests share connections by proxy. Other connections are keyed
+/// by the destination scheme and authority and the proxy setting.
 ///
 ///
 /// ```notrust
@@ -247,19 +248,26 @@ impl Connection {
 struct PoolKey(Arc<PoolKeyInner>);
 
 impl PoolKey {
-    fn new(uri: &Uri, proxy: Option<&Proxy>) -> Self {
-        let inner = PoolKeyInner(
-            uri.scheme().expect("uri with scheme").clone(),
-            uri.authority().expect("uri with authority").clone(),
-            proxy.cloned(),
-        );
+    fn for_destination(uri: &Uri, proxy: Option<&Proxy>) -> Self {
+        let inner = PoolKeyInner::Destination {
+            scheme: uri.scheme().expect("uri with scheme").clone(),
+            authority: uri.authority().expect("uri with authority").clone(),
+            proxy: proxy.cloned(),
+        };
 
         PoolKey(Arc::new(inner))
     }
 }
 
 #[derive(PartialEq, Eq)]
-struct PoolKeyInner(Scheme, Authority, Option<Proxy>);
+enum PoolKeyInner {
+    Destination {
+        scheme: Scheme,
+        authority: Authority,
+        proxy: Option<Proxy>,
+    },
+    ForwardProxy(Proxy),
+}
 
 #[derive(Debug)]
 struct Pool {
@@ -396,17 +404,32 @@ impl fmt::Debug for Connection {
 
 impl fmt::Debug for PoolKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PoolKey")
-            .field("scheme", &self.0.0)
-            .field("authority", &DebugAuthority(&self.0.1))
-            .field("proxy", &self.0.2)
-            .finish()
+        match self.0.as_ref() {
+            PoolKeyInner::Destination {
+                scheme,
+                authority,
+                proxy,
+            } => f
+                .debug_struct("PoolKey")
+                .field("scheme", scheme)
+                .field("authority", &DebugAuthority(authority))
+                .field("proxy", proxy)
+                .finish(),
+            PoolKeyInner::ForwardProxy(proxy) => {
+                f.debug_tuple("PoolKey::ForwardProxy").field(proxy).finish()
+            }
+        }
     }
 }
 
 impl<'a, 'b> From<&'a ConnectionDetails<'b>> for PoolKey {
     fn from(details: &'a ConnectionDetails) -> Self {
-        PoolKey::new(details.uri, details.config.proxy())
+        if let Some(proxy) = details.config.forward_proxy(details.uri) {
+            return PoolKey(Arc::new(PoolKeyInner::ForwardProxy(proxy.clone())));
+        }
+        // Keep the configured proxy in the key even when the target bypasses it.
+        // Custom connectors may use that configuration to choose a transport.
+        PoolKey::for_destination(details.uri, details.config.proxy())
     }
 }
 
@@ -415,9 +438,8 @@ mod test {
     use super::*;
 
     #[test]
-    fn poolkey_new() {
-        // Test that PoolKey::new() does not panic on unrecognized schemes.
-        PoolKey::new(&Uri::from_static("zzz://example.com"), None);
+    fn destination_pool_key_accepts_unrecognized_schemes() {
+        PoolKey::for_destination(&Uri::from_static("zzz://example.com"), None);
     }
 
     #[test]
@@ -627,6 +649,34 @@ mod config_pooling_tests {
     }
 
     #[test]
+    fn forwarded_and_direct_connections_to_same_authority_do_not_share_pool() {
+        let proxy = crate::Proxy::builder(crate::ProxyProtocol::Http)
+            .host("127.0.0.1")
+            .port(8080)
+            .no_proxy("127.0.0.1")
+            .build()
+            .unwrap();
+        let config = Agent::config_builder().proxy(Some(proxy)).build();
+        let agent = agent(config);
+
+        let request = |uri| {
+            agent
+                .get(uri)
+                .call()
+                .unwrap()
+                .body_mut()
+                .read_to_string()
+                .unwrap()
+        };
+        let forwarded = "http://forwarded.test/";
+        let direct = "http://127.0.0.1:8080/";
+        assert_eq!(request(forwarded), "1");
+        assert_eq!(request(direct), "2");
+        assert_eq!(request(forwarded), "1");
+        assert_eq!(request(direct), "2");
+    }
+
+    #[test]
     fn request_settings_preserve_pooling() {
         let base = Agent::config_builder().proxy(None).build();
         let agent = agent(base.clone());
@@ -759,7 +809,7 @@ mod shutdown_registry_tests {
             pool.register_shutdown(weak(&handle)).unwrap();
             pool.add(Connection {
                 transport: Box::new(IdleTransport { _handle: handle }),
-                key: PoolKey::new(&Uri::from_static("http://example.test/"), None),
+                key: PoolKey::for_destination(&Uri::from_static("http://example.test/"), None),
                 last_use: now,
                 pool: Weak::new(),
                 position_per_host: None,

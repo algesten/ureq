@@ -55,6 +55,8 @@ pub(crate) fn run(
         .unwrap_or(current_time);
     let mut timings = CallTimings::new(timeouts, current_time).with_io_timeouts(&config);
 
+    // Keep proxy credentials outside the request that ureq-proto carries across redirects.
+    let proxy_authorization = take_forward_proxy_authorization(&mut request, &config);
     let mut call = Call::new(request)?;
 
     if force_send_body {
@@ -72,6 +74,8 @@ pub(crate) fn run(
         if timed_out {
             return Err(Error::Timeout(Timeout::Global));
         }
+
+        prepare_proxy_request(&mut call, &config, &proxy_authorization)?;
 
         match call_run(
             agent,
@@ -136,6 +140,49 @@ pub(crate) fn run(
     }
 
     Ok(response)
+}
+
+fn take_forward_proxy_authorization(
+    request: &mut Request<()>,
+    config: &Config,
+) -> Vec<HeaderValue> {
+    let can_forward = config
+        .proxy()
+        .is_some_and(|proxy| proxy.protocol().is_connect() && !proxy.force_tunnel());
+    if !can_forward {
+        return Vec::new();
+    }
+
+    match request.headers_mut().entry(header::PROXY_AUTHORIZATION) {
+        header::Entry::Occupied(entry) => entry.remove_entry_mult().1.collect(),
+        header::Entry::Vacant(_) => Vec::new(),
+    }
+}
+
+fn prepare_proxy_request(
+    call: &mut Call<Prepare>,
+    config: &Config,
+    proxy_authorization: &[HeaderValue],
+) -> Result<(), Error> {
+    let forward_proxy = config.forward_proxy(call.uri());
+    call.absolute_form(forward_proxy.is_some());
+    let Some(proxy) = forward_proxy else {
+        return Ok(());
+    };
+
+    if !proxy_authorization.is_empty() {
+        for value in proxy_authorization {
+            call.header(header::PROXY_AUTHORIZATION, value.clone())?;
+        }
+        return Ok(());
+    }
+
+    if let Some(auth) = proxy.basic_auth_value() {
+        // Base64 and the "Basic " prefix are valid header value bytes.
+        let value = HeaderValue::from_str(&auth).unwrap();
+        call.header(header::PROXY_AUTHORIZATION, value)?;
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -379,7 +426,10 @@ fn connect(
 
     // For most proxy configs, the proxy itself should resolve the host name we are connecting to.
     // However for SOCKS4, we must do it and pass the resolved IP to the proxy.
-    let is_proxy_local_resolve = config.proxy().map(|p| p.resolve_target()).unwrap_or(false);
+    // A request forwarded to an HTTP proxy names its target in the request line, so the
+    // resolved address would go unused.
+    let is_proxy_local_resolve = config.proxy().map(|p| p.resolve_target()).unwrap_or(false)
+        && config.forward_proxy(uri).is_none();
 
     // Tells if this host matches NO_PROXY
     let is_no_proxy = config.proxy().map(|p| p.is_no_proxy(uri)).unwrap_or(false);

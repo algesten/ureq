@@ -1,5 +1,7 @@
 # Unreleased
 
+  * Forward plain HTTP via HTTP(S) proxies by default. Use `force_tunnel(true)` to keep using CONNECT #1242
+
 # 3.6.0
 
   * Default to aws-lc-rs for rustls for hybrid post-quantum (PQC) key exchange #1248
