@@ -33,7 +33,7 @@ impl ConnectionPool {
         max_idle_age: Duration,
         use_pool: bool,
     ) -> Result<Connection, Error> {
-        let key = details.into();
+        let key = PoolKey::from(details);
 
         let mut pool = self.pool.lock().unwrap();
         if pool.closed {
@@ -248,7 +248,7 @@ impl Connection {
 struct PoolKey(Arc<PoolKeyInner>);
 
 impl PoolKey {
-    fn new(uri: &Uri, proxy: Option<&Proxy>) -> Self {
+    fn for_destination(uri: &Uri, proxy: Option<&Proxy>) -> Self {
         let inner = PoolKeyInner::Destination {
             scheme: uri.scheme().expect("uri with scheme").clone(),
             authority: uri.authority().expect("uri with authority").clone(),
@@ -427,7 +427,9 @@ impl<'a, 'b> From<&'a ConnectionDetails<'b>> for PoolKey {
         if let Some(proxy) = details.config.forward_proxy(details.uri) {
             return PoolKey(Arc::new(PoolKeyInner::ForwardProxy(proxy.clone())));
         }
-        PoolKey::new(details.uri, details.config.proxy())
+        // Keep the configured proxy in the key even when the target bypasses it.
+        // Custom connectors may use that configuration to choose a transport.
+        PoolKey::for_destination(details.uri, details.config.proxy())
     }
 }
 
@@ -436,9 +438,8 @@ mod test {
     use super::*;
 
     #[test]
-    fn poolkey_new() {
-        // Test that PoolKey::new() does not panic on unrecognized schemes.
-        PoolKey::new(&Uri::from_static("zzz://example.com"), None);
+    fn destination_pool_key_accepts_unrecognized_schemes() {
+        PoolKey::for_destination(&Uri::from_static("zzz://example.com"), None);
     }
 
     #[test]
@@ -808,7 +809,7 @@ mod shutdown_registry_tests {
             pool.register_shutdown(weak(&handle)).unwrap();
             pool.add(Connection {
                 transport: Box::new(IdleTransport { _handle: handle }),
-                key: PoolKey::new(&Uri::from_static("http://example.test/"), None),
+                key: PoolKey::for_destination(&Uri::from_static("http://example.test/"), None),
                 last_use: now,
                 pool: Weak::new(),
                 position_per_host: None,

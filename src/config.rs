@@ -491,6 +491,8 @@ impl Config {
 
     /// Max number of idle pooled connections per host/port combo.
     ///
+    /// Forwarded HTTP connections count toward the limit for their proxy.
+    ///
     /// This setting has no effect when used per-request.
     ///
     /// Defaults to 3
@@ -721,6 +723,8 @@ impl<Scope: private::ConfigScope> ConfigBuilder<Scope> {
     }
 
     /// Max number of idle pooled connections per host/port combo.
+    ///
+    /// Forwarded HTTP connections count toward the limit for their proxy.
     ///
     /// This setting has no effect when used per-request.
     ///
