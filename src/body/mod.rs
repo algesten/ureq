@@ -738,10 +738,18 @@ fn split_content_type(content_type: &str) -> (Option<String>, Option<String>) {
 
     let mut charset = None;
 
-    for maybe_charset in split {
-        let maybe_charset = maybe_charset.trim();
-        if let Some(s) = maybe_charset.strip_prefix("charset=") {
-            charset = Some(s.to_string());
+    for param in split {
+        // Parameter names are case-insensitive, and a quoted value is
+        // equivalent to the unquoted token (RFC 9110 5.6.6).
+        let Some((name, value)) = param.trim().split_once('=') else {
+            continue;
+        };
+        if name.eq_ignore_ascii_case("charset") {
+            let value = value
+                .strip_prefix('"')
+                .and_then(|v| v.strip_suffix('"'))
+                .unwrap_or(value);
+            charset = Some(value.to_string());
         }
     }
 
@@ -1030,6 +1038,43 @@ mod test {
         let res = crate::get("https://my.test/get").call().unwrap();
         assert_eq!(res.body().mime_type(), Some("application/json"));
         assert_eq!(res.body().charset(), Some("iso-8859-4"));
+    }
+
+    #[test]
+    fn content_type_with_quoted_or_uppercase_charset() {
+        init_test_log();
+        // RFC 9110 5.6.6: parameter names are case-insensitive, and a quoted
+        // parameter value is equivalent to the unquoted token.
+        for (path, content_type) in [
+            ("/quoted", "text/plain; charset=\"iso-8859-4\""),
+            ("/upper", "text/plain; Charset=iso-8859-4"),
+            ("/both", "text/plain;CHARSET=\"iso-8859-4\""),
+        ] {
+            set_handler(path, 200, &[("content-type", content_type)], b"{}");
+
+            let res = crate::get(format!("https://my.test{path}")).call().unwrap();
+            assert_eq!(res.body().mime_type(), Some("text/plain"));
+            assert_eq!(res.body().charset(), Some("iso-8859-4"), "{content_type}");
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "charset")]
+    fn read_to_string_with_quoted_charset() {
+        init_test_log();
+        set_handler(
+            "/get",
+            200,
+            &[
+                ("content-type", "text/plain; charset=\"ISO-8859-1\""),
+                ("content-length", "4"),
+            ],
+            b"caf\xe9",
+        );
+
+        let mut res = crate::get("https://my.test/get").call().unwrap();
+        let s = res.body_mut().read_to_string().unwrap();
+        assert_eq!(s, "caf\u{e9}");
     }
 
     #[test]

@@ -2,6 +2,7 @@
 
   * Forward plain HTTP via HTTP(S) proxies by default. Use `force_tunnel(true)` to keep using CONNECT #1242
   * Trim whitespace around NO_PROXY entries #1253
+  * Recognize quoted and mixed-case `charset` parameters in Content-Type
 
 # 3.6.0
 
