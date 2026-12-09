@@ -2,6 +2,7 @@ mod read;
 
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::{fmt, io, time};
 
@@ -55,23 +56,34 @@ impl<In: Transport> Connector<In> for TcpConnector {
     }
 }
 
-impl ShutdownHandle for TcpStream {
+/// How long a read may block before the shutdown flag is checked again.
+///
+/// Windows does not wake a `recv` that is already blocked when another thread
+/// shuts the socket down, so the read has to return periodically to observe
+/// the flag. Shutting the socket down wakes the read on every other platform,
+/// so there is no polling there.
+#[cfg(windows)]
+const SHUTDOWN_POLL_INTERVAL: Option<std::time::Duration> =
+    Some(std::time::Duration::from_millis(50));
+#[cfg(not(windows))]
+const SHUTDOWN_POLL_INTERVAL: Option<std::time::Duration> = None;
+
+impl ShutdownHandle for TcpShutdown {
     fn shutdown(&self) {
-        // Shutdown can wake a read with EOF rather than an error. We considered
-        // distinguishing this for close-delimited bodies (e.g. Connection: close
-        // without Content-Length or chunked framing), which can then appear
-        // complete despite missing data. That framing already cannot distinguish
-        // a complete body from a premature connection close. With Content-Length,
-        // missing bytes still produce an error.
-        //
-        // We deliberately accept the close-delimited ambiguity: guaranteeing a
-        // cancellation error would require extra synchronized state, such as an
-        // atomic flag checked by the I/O path. That edge case does not justify
-        // the machinery. Sharing the socket lets us interrupt I/O directly,
-        // without a mutex around it or a separate cancellation flag.
-        debug!("Shutdown: {:?}", self.peer_addr().ok());
+        // Publish the intent before the socket call, so a read that returns
+        // because of the shutdown also observes the flag.
+        self.flag.store(true, Ordering::SeqCst);
+
+        // Shutdown can wake a read with EOF rather than an error. We accept that
+        // close-delimited bodies (e.g. Connection: close without Content-Length
+        // or chunked framing) can then appear complete despite missing data:
+        // that framing already cannot distinguish a complete body from a
+        // premature connection close, and with Content-Length missing bytes
+        // still produce an error. The flag above narrows the window; it cannot
+        // close it where the read has already returned EOF.
+        debug!("Shutdown: {:?}", self.stream.peer_addr().ok());
         // An error means the socket is already closed or shut down.
-        let _ = TcpStream::shutdown(self, Shutdown::Both);
+        let _ = TcpStream::shutdown(&self.stream, Shutdown::Both);
     }
 }
 
@@ -232,6 +244,9 @@ pub struct TcpTransport {
     /// In an `Arc` so that the [`ShutdownHandle`] can share it (weakly) and shut the
     /// socket down while this transport is in use. All I/O goes via `&TcpStream`.
     stream: Arc<TcpStream>,
+    /// Shared with the shutdown handle so a read blocked on Windows can observe
+    /// the shutdown between poll slices.
+    shutdown: Arc<TcpShutdown>,
     buffers: LazyBuffers,
     timeout_write: Option<Duration>,
     timeout_read: Option<Duration>,
@@ -239,8 +254,14 @@ pub struct TcpTransport {
 
 impl TcpTransport {
     pub fn new(stream: TcpStream, buffers: LazyBuffers) -> TcpTransport {
+        let stream = Arc::new(stream);
+        let shutdown = Arc::new(TcpShutdown {
+            stream: stream.clone(),
+            flag: AtomicBool::new(false),
+        });
         TcpTransport {
-            stream: Arc::new(stream),
+            stream,
+            shutdown,
             buffers,
             timeout_read: None,
             timeout_write: None,
@@ -249,8 +270,16 @@ impl TcpTransport {
 
     /// A handle to shut down the socket while this transport is in use.
     pub(crate) fn shutdown_handle(&self) -> Weak<dyn ShutdownHandle> {
-        Arc::downgrade(&self.stream) as Weak<dyn ShutdownHandle>
+        Arc::downgrade(&self.shutdown) as Weak<dyn ShutdownHandle>
     }
+}
+
+/// Shuts down a [`TcpTransport`] from another thread.
+struct TcpShutdown {
+    stream: Arc<TcpStream>,
+    /// Set before the socket is shut down. The read path checks it between
+    /// poll slices, which is what wakes a read Windows does not cancel.
+    flag: AtomicBool,
 }
 
 // The goal here is to only cause a syscall to set the timeout if it's necessary.
@@ -340,6 +369,8 @@ impl Transport for TcpTransport {
             &mut stream,
             input,
             timeout.not_zero().map(|t| *t),
+            &self.shutdown.flag,
+            SHUTDOWN_POLL_INTERVAL,
             || started.elapsed(),
             |stream, left| {
                 // Keep the cache in step so maybe_update_timeout() later restores the full value.
@@ -472,6 +503,8 @@ mod test {
             &mut reader,
             &mut buf,
             Some(time::Duration::from_secs(5)),
+            &AtomicBool::new(false),
+            None,
             || time::Duration::from_secs(1),
             |_, left| {
                 update_timeout(&mut previous, Some(left.into()), || {

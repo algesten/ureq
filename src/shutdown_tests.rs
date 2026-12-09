@@ -7,6 +7,7 @@ use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::mpsc;
 use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::config::Config;
 use crate::http::Uri;
@@ -85,6 +86,68 @@ fn shutdown_interrupts_request_awaiting_response() {
     agent.shutdown();
 
     let result = worker.recv().expect("shutdown to interrupt the request");
+    assert!(is_io(&result), "{result:?}");
+}
+
+#[test]
+fn shutdown_wakes_blocked_read_promptly() {
+    // The peer timeout is the only thing that would end the blocked read
+    // without a working shutdown. The bound below is well under it.
+    const PEER_TIMEOUT: Duration = Duration::from_secs(5);
+    const BOUND: Duration = Duration::from_secs(1);
+
+    let (url, accepted) = serve(b"");
+    let config = Agent::config_builder()
+        .proxy(None)
+        .timeout_global(Some(PEER_TIMEOUT))
+        .build();
+    let agent = Agent::with_parts(config, TcpConnector::default(), LoopbackResolver);
+
+    let worker = {
+        let agent = agent.clone();
+        spawn(move || agent.get(&url).call().map(|_| ()))
+    };
+
+    // The server never answers, so the worker is blocked in a socket read.
+    let _conn = accepted.recv().expect("request to connect");
+    // Let the worker get past sending the request and into the read.
+    thread::sleep(Duration::from_millis(200));
+
+    let shutdown_at = Instant::now();
+    agent.shutdown();
+
+    let result = worker
+        .recv_timeout(PEER_TIMEOUT + Duration::from_secs(2))
+        .expect("request to finish after the peer timeout");
+    let waited = shutdown_at.elapsed();
+
+    assert!(
+        waited < BOUND,
+        "shutdown took {waited:?} with a {PEER_TIMEOUT:?} peer timeout"
+    );
+    assert!(is_io(&result), "{result:?}");
+}
+
+#[test]
+fn shutdown_wakes_blocked_read_without_a_timeout() {
+    // No timeout is configured, so without a working shutdown the worker would
+    // block until the server closes the connection.
+    let (url, accepted) = serve(b"");
+    let agent = agent();
+
+    let worker = {
+        let agent = agent.clone();
+        spawn(move || agent.get(&url).call().map(|_| ()))
+    };
+
+    let _conn = accepted.recv().expect("request to connect");
+    thread::sleep(Duration::from_millis(200));
+
+    agent.shutdown();
+
+    let result = worker
+        .recv_timeout(Duration::from_secs(2))
+        .expect("shutdown to wake the blocked read");
     assert!(is_io(&result), "{result:?}");
 }
 
