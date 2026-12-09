@@ -1,6 +1,7 @@
 # Unreleased
 
   * Forward plain HTTP via HTTP(S) proxies by default. Use `force_tunnel(true)` to keep using CONNECT #1242
+  * Recognize quoted and mixed-case `charset` parameters in Content-Type #1250
 
 # 3.6.0
 
