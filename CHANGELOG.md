@@ -1,6 +1,7 @@
 # Unreleased
 
   * Forward plain HTTP via HTTP(S) proxies by default. Use `force_tunnel(true)` to keep using CONNECT #1242
+  * Trim whitespace around NO_PROXY entries #1253
 
 # 3.6.0
 
