@@ -1,0 +1,19 @@
+[package]
+name = "ureq-winunsafe"
+version = "0.1.0"
+edition = "2024"
+description = "Windows API wrappers that isolate unsafe code for ureq"
+license = "MIT"
+repository = "https://github.com/algesten/ureq"
+readme = "README.md"
+
+[package.metadata.docs.rs]
+default-target = "x86_64-pc-windows-msvc"
+
+[workspace]
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_IO"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+proptest = "1"

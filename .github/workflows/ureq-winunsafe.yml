@@ -1,0 +1,42 @@
+name: ureq-winunsafe
+on:
+  pull_request:
+    paths:
+      - 'ureq-winunsafe/**'
+      - '.github/workflows/ureq-winunsafe.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  interruption:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+        suite: [specific, fuzz]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: ureq-winunsafe
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Package and verify the library
+        if: matrix.suite == 'specific'
+        run: cargo package --locked
+      - name: Compile the public usage example
+        if: matrix.suite == 'specific'
+        run: cargo test --locked --doc
+      - name: Specific shutdown cases and plain-shutdown control
+        if: matrix.suite == 'specific'
+        run: cargo test --locked --test interruption -- --nocapture --skip fuzz_read_shutdown_race
+      - name: Fuzz read and shutdown timing
+        if: matrix.suite == 'fuzz'
+        env:
+          PROPTEST_CASES: 2048
+        run: cargo test --locked --test interruption fuzz_read_shutdown_race -- --exact --nocapture
