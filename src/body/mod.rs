@@ -1059,6 +1059,20 @@ mod test {
     }
 
     #[test]
+    fn charset_like_text_inside_a_quoted_parameter_is_ignored() {
+        let (_, charset) = super::split_content_type(
+            r#"text/plain; charset=iso-8859-1; note="legacy; Charset=utf-8; text""#,
+        );
+        assert_eq!(charset.as_deref(), Some("iso-8859-1"));
+    }
+
+    #[test]
+    fn quoted_charset_decodes_quoted_pairs() {
+        let (_, charset) = super::split_content_type(r#"text/plain; Charset="iso\-8859-1""#);
+        assert_eq!(charset.as_deref(), Some("iso-8859-1"));
+    }
+
+    #[test]
     #[cfg(feature = "charset")]
     fn read_to_string_with_quoted_charset() {
         init_test_log();
