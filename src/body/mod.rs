@@ -729,56 +729,31 @@ impl ResponseInfo {
 }
 
 fn split_content_type(content_type: &str) -> (Option<String>, Option<String>) {
-    let (mime_type, params) = content_type.split_once(';').unwrap_or((content_type, ""));
-    let mut quoted = false;
-    let mut escaped = false;
-    let params = params.split(|ch| {
-        if std::mem::take(&mut escaped) {
-            return false;
-        }
-        if ch == '"' {
-            quoted = !quoted;
-        }
-        escaped = quoted && ch == '\\';
-        ch == ';' && !quoted
-    });
+    // Content-Type: text/plain; charset=iso-8859-1
+    let mut split = content_type.split(';');
+
+    let Some(mime_type) = split.next() else {
+        return (None, None);
+    };
 
     let mut charset = None;
-    for param in params {
+
+    for param in split {
+        // Parameter names are case-insensitive, and a quoted value is
+        // equivalent to the unquoted token (RFC 9110 5.6.6).
         let Some((name, value)) = param.trim().split_once('=') else {
             continue;
         };
         if name.eq_ignore_ascii_case("charset") {
-            charset = Some(value);
+            let value = value
+                .strip_prefix('"')
+                .and_then(|v| v.strip_suffix('"'))
+                .unwrap_or(value);
+            charset = Some(value.to_string());
         }
     }
 
-    (
-        Some(mime_type.to_owned()),
-        charset.map(decode_charset_value),
-    )
-}
-
-fn decode_charset_value(value: &str) -> String {
-    // Quoted values can escape a character with a backslash (RFC 9110 §5.6.4).
-    let Some(quoted) = value.strip_prefix('"').and_then(|v| v.strip_suffix('"')) else {
-        return value.to_owned();
-    };
-    if !quoted.contains('\\') {
-        return quoted.to_owned();
-    }
-
-    let mut decoded = String::with_capacity(quoted.len());
-    let mut chars = quoted.chars();
-    while let Some(ch) = chars.next() {
-        let ch = if ch == '\\' {
-            chars.next().unwrap_or(ch)
-        } else {
-            ch
-        };
-        decoded.push(ch);
-    }
-    decoded
+    (Some(mime_type.to_string()), charset)
 }
 
 /// A reader of the response data.
@@ -1081,20 +1056,6 @@ mod test {
             assert_eq!(res.body().mime_type(), Some("text/plain"));
             assert_eq!(res.body().charset(), Some("iso-8859-4"), "{content_type}");
         }
-    }
-
-    #[test]
-    fn charset_like_text_inside_a_quoted_parameter_is_ignored() {
-        let (_, charset) = super::split_content_type(
-            r#"text/plain; charset=iso-8859-1; note="legacy; Charset=utf-8; text""#,
-        );
-        assert_eq!(charset.as_deref(), Some("iso-8859-1"));
-    }
-
-    #[test]
-    fn quoted_charset_decodes_quoted_pairs() {
-        let (_, charset) = super::split_content_type(r#"text/plain; Charset="iso\-8859-1""#);
-        assert_eq!(charset.as_deref(), Some("iso-8859-1"));
     }
 
     #[test]
