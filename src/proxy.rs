@@ -644,8 +644,7 @@ impl NoProxy {
 
         for attempt in TRY_ENV {
             if let Ok(env) = std::env::var(attempt) {
-                let inner = env.split(',').filter_map(NoProxyEntry::try_parse).collect();
-                return Some(Self { inner });
+                return Some(Self::parse_env(&env));
             }
         }
 
@@ -675,6 +674,17 @@ impl NoProxy {
         }
         #[cfg(not(all(windows, feature = "win-system-proxy")))]
         None
+    }
+
+    /// Parse the comma separated value of `NO_PROXY`. Entries are trimmed, so
+    /// `localhost, example.com` works like `localhost,example.com`.
+    fn parse_env(env: &str) -> Self {
+        let inner = env
+            .split(',')
+            .map(str::trim)
+            .filter_map(NoProxyEntry::try_parse)
+            .collect();
+        Self { inner }
     }
 
     pub fn is_no_proxy(&self, host: &str) -> bool {
@@ -1061,6 +1071,17 @@ mod tests {
         assert!(!is_no_proxy(&p, "api.prod")); // different suffix
         assert!(!is_no_proxy(&p, "docs.rs")); // unrelated
         assert!(!is_no_proxy(&p, "127.0.0.2")); // different IP
+    }
+
+    #[test]
+    fn no_proxy_env_entries_are_trimmed() {
+        let no_proxy = NoProxy::parse_env("localhost, *.dev ,  .staging,\t127.0.0.1");
+
+        assert!(no_proxy.is_no_proxy("localhost"));
+        assert!(no_proxy.is_no_proxy("api.dev"));
+        assert!(no_proxy.is_no_proxy("app.staging"));
+        assert!(no_proxy.is_no_proxy("127.0.0.1"));
+        assert!(!no_proxy.is_no_proxy("docs.rs"));
     }
 
     #[test]
