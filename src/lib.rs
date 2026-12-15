@@ -1071,6 +1071,42 @@ pub(crate) mod test {
 
     #[test]
     #[cfg(feature = "_test")]
+    fn redirect_without_location_returns_response() {
+        use crate::transport::set_handler;
+        init_test_log();
+
+        set_handler("/with-body", 307, &[("Content-Length", "5")], b"hello");
+        set_handler("/no-body", 302, &[("Content-Length", "0")], &[]);
+        set_handler(
+            "/to-with-body",
+            302,
+            &[("Location", "http://example.org/with-body")],
+            &[],
+        );
+
+        let mut res = get("http://example.test/with-body").call().unwrap();
+        assert_eq!(res.status(), 307);
+        assert_eq!(res.body_mut().read_to_string().unwrap(), "hello");
+
+        let mut res = get("http://example.test/no-body").call().unwrap();
+        assert_eq!(res.status(), 302);
+        assert_eq!(res.body_mut().read_to_string().unwrap(), "");
+
+        // There is nothing to follow in the last response of this chain, so it
+        // must not count towards max_redirects.
+        let mut res = get("http://example.test/to-with-body")
+            .config()
+            .max_redirects(1)
+            .build()
+            .call()
+            .unwrap();
+        assert_eq!(res.status(), 307);
+        assert_eq!(res.get_uri().path(), "/with-body");
+        assert_eq!(res.body_mut().read_to_string().unwrap(), "hello");
+    }
+
+    #[test]
+    #[cfg(feature = "_test")]
     fn post_redirect_to_get_removes_content_length() {
         // Regression test for issue #1135
         // When a POST with body redirects to GET, Content-Length should not be sent

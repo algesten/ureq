@@ -264,6 +264,11 @@ fn call_run(
     }
     response.extensions_mut().insert(ResponseUri(uri));
 
+    // Without a `Location` there is nowhere to redirect to, which makes this the
+    // final response. See RFC 9110 section 15.4.
+    let is_redirect =
+        response.status().is_redirection() && response.headers().contains_key(header::LOCATION);
+
     let ret = match response_result {
         RecvResponseResult::RecvBody(call) => {
             let timings = mem::take(timings);
@@ -274,7 +279,7 @@ fn call_run(
                 ..Default::default()
             };
 
-            if response.status().is_redirection() {
+            if is_redirect {
                 if is_following_redirects {
                     let call = handler.consume_redirect_body()?;
 
@@ -291,7 +296,9 @@ fn call_run(
         RecvResponseResult::Redirect(call) => {
             cleanup(connection, call.must_close_connection(), timings.now());
 
-            if is_following_redirects {
+            if !is_redirect {
+                CallResult::Response(response, BodyHandler::default())
+            } else if is_following_redirects {
                 CallResult::Redirect(call, mem::take(timings))
             } else if config.max_redirects_do_error() {
                 return Err(Error::TooManyRedirects);
