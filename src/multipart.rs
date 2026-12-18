@@ -375,12 +375,12 @@ impl<'a> Form<'a> {
             let mut header_size = 0;
             // Content-Disposition: form-data; name="..."
             header_size += b"Content-Disposition: form-data; name=\"".len();
-            header_size += name.len();
+            header_size += escaped_param_len(name);
             header_size += b"\"".len();
 
             if let Some(ref filename) = part.meta.file_name {
                 header_size += b"; filename=\"".len();
-                header_size += filename.len();
+                header_size += escaped_param_len(filename);
                 header_size += b"\"".len();
             }
             header_size += 2; // \r\n
@@ -448,12 +448,12 @@ impl<'a> Form<'a> {
         self.state
             .buffer
             .extend_from_slice(b"Content-Disposition: form-data; name=\"");
-        self.state.buffer.extend_from_slice(name.as_bytes());
+        write_escaped_param(&mut self.state.buffer, name);
         self.state.buffer.extend_from_slice(b"\"");
 
         if let Some(ref filename) = part.meta.file_name {
             self.state.buffer.extend_from_slice(b"; filename=\"");
-            self.state.buffer.extend_from_slice(filename.as_bytes());
+            write_escaped_param(&mut self.state.buffer, filename);
             self.state.buffer.extend_from_slice(b"\"");
         }
 
@@ -585,6 +585,36 @@ impl io::Read for Form<'_> {
             }
         }
     }
+}
+
+/// Encoded length of a `Content-Disposition` parameter value after percent-encoding
+/// `"`, `\r`, and `\n` per the WHATWG multipart/form-data encoding algorithm.
+fn escaped_param_len(s: &str) -> usize {
+    s.bytes().fold(0, |acc, b| {
+        acc + match b {
+            b'"' | b'\r' | b'\n' => 3,
+            _ => 1,
+        }
+    })
+}
+
+/// Write a `Content-Disposition` parameter value, percent-encoding `"`, `\r`, and `\n`
+/// per the WHATWG multipart/form-data encoding algorithm.
+fn write_escaped_param(buf: &mut Vec<u8>, s: &str) {
+    let bytes = s.as_bytes();
+    let mut start = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        let escaped = match b {
+            b'"' => b"%22",
+            b'\r' => b"%0D",
+            b'\n' => b"%0A",
+            _ => continue,
+        };
+        buf.extend_from_slice(&bytes[start..i]);
+        buf.extend_from_slice(escaped);
+        start = i + 1;
+    }
+    buf.extend_from_slice(&bytes[start..]);
 }
 
 #[cfg(test)]
@@ -742,5 +772,44 @@ mod tests {
         let ct_str = ct.to_str().unwrap();
         assert!(ct_str.starts_with("multipart/form-data; boundary="));
         assert!(ct_str.contains(form.boundary()));
+    }
+
+    #[test]
+    fn test_form_escapes_content_disposition_params() {
+        let mut form = Form::new()
+            .part(
+                "field\"a\r\nb",
+                Part::text("hello").file_name("report \"final\"\r\nX-Injected: 1.txt"),
+            )
+            .part("utf8", Part::text("body").file_name("café \"menu\".txt"));
+
+        let expected_len = form.content_length();
+        let mut result = Vec::new();
+        form.read_to_end(&mut result).unwrap();
+
+        assert_eq!(expected_len, Some(result.len() as u64));
+
+        let output = String::from_utf8(result).unwrap();
+        let expected_part1 = concat!(
+            "Content-Disposition: form-data; ",
+            "name=\"field%22a%0D%0Ab\"; ",
+            "filename=\"report %22final%22%0D%0AX-Injected: 1.txt\"\r\n",
+        );
+        assert!(
+            output.contains(expected_part1),
+            "unexpected output: {output}"
+        );
+        assert!(
+            !output.contains("\r\nX-Injected:"),
+            "header injection was not prevented: {output}"
+        );
+        let expected_part2 = concat!(
+            "Content-Disposition: form-data; ",
+            "name=\"utf8\"; filename=\"café %22menu%22.txt\"\r\n",
+        );
+        assert!(
+            output.contains(expected_part2),
+            "unexpected utf8 output: {output}"
+        );
     }
 }
