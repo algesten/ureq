@@ -12,6 +12,7 @@
 //! Please provide API feedback in this issue: [issue-1128](https://github.com/algesten/ureq/issues/1128).
 //!
 use mime_guess::Mime;
+use percent_encoding::percent_encode_byte;
 use ureq_proto::http::{self, HeaderValue};
 
 use crate::{AsSendBody, Error, SendBody, util::private::Private};
@@ -20,6 +21,9 @@ use std::path::Path;
 
 const BOUNDARY_PREFIX: &str = "----formdata-ureq-";
 const BOUNDARY_SUFFIX_LEN: usize = 16;
+
+// WHATWG multipart names and filenames preserve all other bytes, including UTF-8.
+const PARAM_ESCAPES: &[u8] = b"\"\r\n";
 
 /// A multipart/form-data request.
 ///
@@ -375,12 +379,12 @@ impl<'a> Form<'a> {
             let mut header_size = 0;
             // Content-Disposition: form-data; name="..."
             header_size += b"Content-Disposition: form-data; name=\"".len();
-            header_size += escaped_param_len(name);
+            header_size += Self::escaped_param_len(name);
             header_size += b"\"".len();
 
             if let Some(ref filename) = part.meta.file_name {
                 header_size += b"; filename=\"".len();
-                header_size += escaped_param_len(filename);
+                header_size += Self::escaped_param_len(filename);
                 header_size += b"\"".len();
             }
             header_size += 2; // \r\n
@@ -420,6 +424,11 @@ impl<'a> Form<'a> {
         Some(total_size)
     }
 
+    fn escaped_param_len(s: &str) -> usize {
+        let escapes = s.bytes().filter(|b| PARAM_ESCAPES.contains(b)).count();
+        s.len() + 2 * escapes
+    }
+
     /// Fill buffer with boundary string
     fn fill_boundary_buffer(&mut self) -> io::Result<()> {
         self.state.buffer.clear();
@@ -448,12 +457,12 @@ impl<'a> Form<'a> {
         self.state
             .buffer
             .extend_from_slice(b"Content-Disposition: form-data; name=\"");
-        write_escaped_param(&mut self.state.buffer, name);
+        Self::write_escaped_param(&mut self.state.buffer, name);
         self.state.buffer.extend_from_slice(b"\"");
 
         if let Some(ref filename) = part.meta.file_name {
             self.state.buffer.extend_from_slice(b"; filename=\"");
-            write_escaped_param(&mut self.state.buffer, filename);
+            Self::write_escaped_param(&mut self.state.buffer, filename);
             self.state.buffer.extend_from_slice(b"\"");
         }
 
@@ -482,6 +491,20 @@ impl<'a> Form<'a> {
         self.state.buffer.extend_from_slice(b"\r\n");
 
         Ok(())
+    }
+
+    fn write_escaped_param(buf: &mut Vec<u8>, s: &str) {
+        let bytes = s.as_bytes();
+        let mut start = 0;
+        for (i, &b) in bytes.iter().enumerate() {
+            if !PARAM_ESCAPES.contains(&b) {
+                continue;
+            }
+            buf.extend_from_slice(&bytes[start..i]);
+            buf.extend_from_slice(percent_encode_byte(b).as_bytes());
+            start = i + 1;
+        }
+        buf.extend_from_slice(&bytes[start..]);
     }
 
     /// Fill buffer with final boundary
@@ -585,36 +608,6 @@ impl io::Read for Form<'_> {
             }
         }
     }
-}
-
-/// Encoded length of a `Content-Disposition` parameter value after percent-encoding
-/// `"`, `\r`, and `\n` per the WHATWG multipart/form-data encoding algorithm.
-fn escaped_param_len(s: &str) -> usize {
-    s.bytes().fold(0, |acc, b| {
-        acc + match b {
-            b'"' | b'\r' | b'\n' => 3,
-            _ => 1,
-        }
-    })
-}
-
-/// Write a `Content-Disposition` parameter value, percent-encoding `"`, `\r`, and `\n`
-/// per the WHATWG multipart/form-data encoding algorithm.
-fn write_escaped_param(buf: &mut Vec<u8>, s: &str) {
-    let bytes = s.as_bytes();
-    let mut start = 0;
-    for (i, &b) in bytes.iter().enumerate() {
-        let escaped = match b {
-            b'"' => b"%22",
-            b'\r' => b"%0D",
-            b'\n' => b"%0A",
-            _ => continue,
-        };
-        buf.extend_from_slice(&bytes[start..i]);
-        buf.extend_from_slice(escaped);
-        start = i + 1;
-    }
-    buf.extend_from_slice(&bytes[start..]);
 }
 
 #[cfg(test)]
