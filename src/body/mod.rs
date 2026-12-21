@@ -723,9 +723,11 @@ impl ResponseInfo {
 
     /// Whether the mime type indicats text.
     fn is_text(&self) -> bool {
+        // Media types are case-insensitive (RFC 9110 8.3.1).
         self.mime_type
             .as_deref()
-            .map(|s| s.starts_with("text/"))
+            .and_then(|s| s.get(..5))
+            .map(|s| s.eq_ignore_ascii_case("text/"))
             .unwrap_or(false)
     }
 }
@@ -741,12 +743,14 @@ fn split_content_type(content_type: &str) -> (Option<String>, Option<String>) {
     let mut charset = None;
 
     for param in split {
-        // Parameter names are case-insensitive, and a quoted value is
-        // equivalent to the unquoted token (RFC 9110 5.6.6).
+        // Parameter names are case-insensitive, optional whitespace is
+        // allowed around "=", and a quoted value is equivalent to the
+        // unquoted token (RFC 9110 5.6.6).
         let Some((name, value)) = param.trim().split_once('=') else {
             continue;
         };
-        if name.eq_ignore_ascii_case("charset") {
+        if name.trim().eq_ignore_ascii_case("charset") {
+            let value = value.trim();
             let value = value
                 .strip_prefix('"')
                 .and_then(|v| v.strip_suffix('"'))
@@ -755,7 +759,7 @@ fn split_content_type(content_type: &str) -> (Option<String>, Option<String>) {
         }
     }
 
-    (Some(mime_type.to_string()), charset)
+    (Some(mime_type.trim().to_string()), charset)
 }
 
 /// A reader of the response data.
@@ -964,13 +968,16 @@ impl fmt::Debug for Body {
 
 impl From<&str> for ContentEncoding {
     fn from(s: &str) -> Self {
-        match s {
-            "gzip" => ContentEncoding::Gzip,
-            "br" => ContentEncoding::Brotli,
-            _ => {
-                debug!("Unknown content-encoding: {}", s);
-                ContentEncoding::Unknown
-            }
+        // Content codings are case-insensitive tokens, and "x-gzip" is
+        // an alias for "gzip" (RFC 9110 8.4.1).
+        let s = s.trim();
+        if s.eq_ignore_ascii_case("gzip") || s.eq_ignore_ascii_case("x-gzip") {
+            ContentEncoding::Gzip
+        } else if s.eq_ignore_ascii_case("br") {
+            ContentEncoding::Brotli
+        } else {
+            debug!("Unknown content-encoding: {}", s);
+            ContentEncoding::Unknown
         }
     }
 }
@@ -1077,6 +1084,75 @@ mod test {
         let mut res = crate::get("https://my.test/get").call().unwrap();
         let s = res.body_mut().read_to_string().unwrap();
         assert_eq!(s, "caf\u{e9}");
+    }
+
+    #[test]
+    fn content_type_media_type_case_and_parameter_whitespace() {
+        init_test_log();
+        // RFC 9110 8.3.1: media types are case-insensitive, and 5.6.6
+        // allows optional whitespace around the parameter "=".
+        set_handler(
+            "/get",
+            200,
+            &[("content-type", "TEXT/PLAIN ; charset = \"iso-8859-4\"")],
+            b"{}",
+        );
+
+        let res = crate::get("https://my.test/get").call().unwrap();
+        assert_eq!(res.body().mime_type(), Some("TEXT/PLAIN"));
+        assert_eq!(res.body().charset(), Some("iso-8859-4"));
+    }
+
+    #[test]
+    #[cfg(feature = "charset")]
+    fn read_to_string_with_uppercase_text_media_type() {
+        init_test_log();
+        set_handler(
+            "/get",
+            200,
+            &[
+                ("content-type", "TEXT/PLAIN; charset=ISO-8859-1"),
+                ("content-length", "4"),
+            ],
+            b"caf\xe9",
+        );
+
+        let mut res = crate::get("https://my.test/get").call().unwrap();
+        let s = res.body_mut().read_to_string().unwrap();
+        assert_eq!(s, "caf\u{e9}");
+    }
+
+    #[test]
+    #[cfg(feature = "gzip")]
+    fn content_encoding_gzip_is_case_insensitive() {
+        use std::io::Write;
+
+        init_test_log();
+        // RFC 9110 8.4.1: content codings are case-insensitive tokens,
+        // and "x-gzip" is an alias for "gzip".
+        for (path, encoding) in [("/upper", "GZip"), ("/alias", "x-gzip")] {
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            encoder.write_all(b"hello").unwrap();
+            let compressed = encoder.finish().unwrap();
+            let compressed_len = compressed.len().to_string();
+            set_handler(
+                path,
+                200,
+                &[
+                    ("content-encoding", encoding),
+                    ("content-length", &compressed_len),
+                ],
+                &compressed,
+            );
+
+            let mut res = crate::get(format!("https://my.test{path}")).call().unwrap();
+            assert!(
+                res.headers().get("content-encoding").is_none(),
+                "{encoding} should be decompressed and stripped"
+            );
+            assert_eq!(res.body_mut().read_to_string().unwrap(), "hello");
+        }
     }
 
     #[test]
