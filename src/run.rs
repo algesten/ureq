@@ -566,6 +566,16 @@ fn send_body(
             // This optimizes away a memcopy if we were to go via call.write().
             let output_used = body.read(output)?;
 
+            // We only get here with more of the content-length left to send. Without
+            // this check, a body that ends early would keep us in this loop forever.
+            if output_used == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "request body is shorter than content-length",
+                )
+                .into());
+            }
+
             // Size checking is still in the call.
             call.consume_direct_write(output_used)?;
 

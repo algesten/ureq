@@ -4,6 +4,7 @@
   * Trim whitespace around NO_PROXY entries #1253
   * Recognize quoted and mixed-case `charset` parameters in Content-Type #1250
   * Escape quotes and newlines in multipart field names and filenames #1255
+  * Return an error when a request body is shorter than its Content-Length
 
 # 3.6.0
 
