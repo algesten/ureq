@@ -893,6 +893,21 @@ mod test {
     }
 
     #[test]
+    fn add_params_to_request_with_non_ascii_query() {
+        let request = Request::builder()
+            .uri("https://foo.bar/path?q=å&r=ä")
+            .body(())
+            .unwrap();
+
+        let amended = amend_request_query(
+            request,
+            vec![QueryParam::new_key_value("key", "ö")].into_iter(),
+        );
+
+        assert_eq!(amended.uri(), "https://foo.bar/path?q=å&r=ä&key=%C3%B6");
+    }
+
+    #[test]
     fn add_params_that_need_percent_encoding() {
         let request = Request::builder()
             .uri("https://foo.bar/path")

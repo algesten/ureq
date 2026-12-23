@@ -1,8 +1,7 @@
 use std::borrow::Cow;
 use std::fmt;
-use std::iter::Enumerate;
 use std::ops::Deref;
-use std::str::Chars;
+use std::str::CharIndices;
 
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 
@@ -105,11 +104,10 @@ impl<'a> QueryParam<'a> {
 }
 
 pub(crate) fn parse_query_params(query_string: &str) -> impl Iterator<Item = QueryParam<'_>> {
-    assert!(query_string.is_ascii());
-    QueryParamIterator(query_string, query_string.chars().enumerate())
+    QueryParamIterator(query_string, query_string.char_indices())
 }
 
-struct QueryParamIterator<'a>(&'a str, Enumerate<Chars<'a>>);
+struct QueryParamIterator<'a>(&'a str, CharIndices<'a>);
 
 impl<'a> Iterator for QueryParamIterator<'a> {
     type Item = QueryParam<'a>;
@@ -210,6 +208,8 @@ mod test {
         assert_eq!(p("foo=bar"), vec!["foo=bar"]);
         assert_eq!(p("foo=bar&"), vec!["foo=bar"]);
         assert_eq!(p("foo=bar&foo2=bar2"), vec!["foo=bar", "foo2=bar2"]);
+        // Uri accepts utf-8 in the query.
+        assert_eq!(p("å=ä&ö=🎉&b=c"), vec!["å=ä", "ö=🎉", "b=c"]);
     }
 
     #[test]
