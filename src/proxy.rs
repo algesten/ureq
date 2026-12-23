@@ -620,7 +620,8 @@ impl NoProxy {
     ///
     /// ## Supported Pattern Types
     ///
-    /// * **Exact match**: `localhost`, `127.0.0.1` - matches the exact hostname (case-insensitive)
+    /// * **Exact match**: `localhost`, `127.0.0.1`, `::1` - matches the exact hostname
+    ///   (case-insensitive). Brackets around an IPv6 address are optional.
     /// * **Wildcard suffix**: `*.example.com` - matches any subdomain of example.com
     /// * **Dot suffix**: `.example.com` - matches any subdomain of example.com (but not example.com itself)
     /// * **Match all**: `*` - bypasses proxy for all requests
@@ -688,6 +689,8 @@ impl NoProxy {
     }
 
     pub fn is_no_proxy(&self, host: &str) -> bool {
+        // Uri::host() keeps the brackets around IPv6 addresses.
+        let host = host.trim_matches(['[', ']']);
         self.inner.iter().any(|entry| entry.matches(host))
     }
 }
@@ -707,7 +710,7 @@ impl NoProxyEntry {
                     .to_ascii_lowercase(),
             ),
             u if u.ends_with(".") => Self::HostPrefix(u.to_ascii_lowercase()),
-            _ => Self::ExactHost(u.to_ascii_lowercase()),
+            _ => Self::ExactHost(u.trim_matches(['[', ']']).to_ascii_lowercase()),
         };
         Some(entry)
     }
@@ -950,6 +953,18 @@ mod tests {
         assert!(!is_no_proxy(&p, "127.0.0.2"));
         assert!(!is_no_proxy(&p, "api.internal.com.evil.com"));
         assert!(!is_no_proxy(&p, "docs.rs"));
+    }
+
+    #[test]
+    fn no_proxy_ipv6_address_with_or_without_brackets() {
+        let uri = Uri::from_static("http://[fe80::a]/");
+        for entry in ["fe80::a", "[fe80::a]", "FE80::A"] {
+            let p = Proxy::builder(ProxyProtocol::Http)
+                .no_proxy(entry)
+                .build()
+                .unwrap();
+            assert!(p.is_no_proxy(&uri), "{entry}");
+        }
     }
 
     #[test]
