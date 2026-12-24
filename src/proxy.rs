@@ -567,6 +567,10 @@ fn decode_userinfo(value: &str) -> Result<String, Error> {
         .map_err(|_| Error::InvalidProxyUrl)
 }
 
+#[allow(
+    clippy::try_from_instead_of_from_str,
+    reason = "Keep the public TryFrom<&str> implementation for existing callers"
+)]
 impl TryFrom<&str> for ProxyProtocol {
     type Error = Error;
 
