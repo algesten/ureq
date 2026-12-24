@@ -1087,6 +1087,12 @@ mod test {
     }
 
     #[test]
+    fn charset_name_must_be_followed_by_equals() {
+        let (_, charset) = super::split_content_type("text/plain; charset =iso-8859-1");
+        assert_eq!(charset, None);
+    }
+
+    #[test]
     fn content_type_media_type_case_and_parameter_whitespace() {
         init_test_log();
         // RFC 9110 8.3.1: media types are case-insensitive, and 5.6.6
