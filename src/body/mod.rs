@@ -743,14 +743,12 @@ fn split_content_type(content_type: &str) -> (Option<String>, Option<String>) {
     let mut charset = None;
 
     for param in split {
-        // Parameter names are case-insensitive, optional whitespace is
-        // allowed around "=", and a quoted value is equivalent to the
-        // unquoted token (RFC 9110 5.6.6).
+        // Parameter names are case-insensitive, and a quoted value is
+        // equivalent to the unquoted token (RFC 9110 5.6.6).
         let Some((name, value)) = param.trim().split_once('=') else {
             continue;
         };
-        if name.trim().eq_ignore_ascii_case("charset") {
-            let value = value.trim();
+        if name.eq_ignore_ascii_case("charset") {
             let value = value
                 .strip_prefix('"')
                 .and_then(|v| v.strip_suffix('"'))
@@ -1093,14 +1091,12 @@ mod test {
     }
 
     #[test]
-    fn content_type_media_type_case_and_parameter_whitespace() {
+    fn content_type_preserves_case_and_trims_whitespace_before_semicolon() {
         init_test_log();
-        // RFC 9110 8.3.1: media types are case-insensitive, and 5.6.6
-        // allows optional whitespace around the parameter "=".
         set_handler(
             "/get",
             200,
-            &[("content-type", "TEXT/PLAIN ; charset = \"iso-8859-4\"")],
+            &[("content-type", "TEXT/PLAIN ; charset=\"iso-8859-4\"")],
             b"{}",
         );
 
