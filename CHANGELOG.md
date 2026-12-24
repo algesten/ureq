@@ -1,5 +1,6 @@
 # Unreleased
 
+  * Decode mixed-case content encodings, `x-gzip` and mixed-case text media types #1256
   * Redact URIs in HTTPS-only and missing-scheme errors #1236
   * Exclude IPv4-mapped addresses from IPv6-only resolution #1236
   * Handle timeout deadlines beyond the clock range #1236
