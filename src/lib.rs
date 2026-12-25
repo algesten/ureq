@@ -1009,6 +1009,22 @@ pub(crate) mod test {
     }
 
     #[test]
+    #[cfg(all(feature = "_test", feature = "json"))]
+    fn agent_run_uses_body_content_type() {
+        transport::set_handler_cb("/json", 200, &[], &[], |req| {
+            assert_eq!(
+                req.headers()["content-type"],
+                "application/json; charset=utf-8"
+            );
+        });
+
+        let request = Request::post("http://example.org/json")
+            .body(SendBody::from_json(&42).unwrap())
+            .unwrap();
+        Agent::new_with_defaults().run(request).unwrap();
+    }
+
+    #[test]
     #[cfg(feature = "multipart")]
     fn test_send_multipart_content_type() {
         use crate::unversioned::multipart::Form;
@@ -1102,6 +1118,49 @@ pub(crate) mod test {
         assert_eq!(res.status(), 200);
         let body = res.body_mut().read_to_string().unwrap();
         assert_eq!(body, "success");
+    }
+
+    #[test]
+    #[cfg(feature = "_test")]
+    fn post_redirect_drops_generated_content_type() {
+        use crate::transport::set_handler_cb;
+
+        set_handler_cb("/form", 302, &[("Location", "/result")], &[], |req| {
+            assert_eq!(
+                req.headers()["content-type"],
+                "application/x-www-form-urlencoded"
+            );
+        });
+        set_handler_cb("/result", 200, &[], &[], |req| {
+            assert_eq!(req.method(), "GET");
+            assert!(!req.headers().contains_key("content-type"));
+        });
+
+        let res = post("http://example.org/form")
+            .send_form([("key", "value")])
+            .unwrap();
+        assert_eq!(res.status(), 200);
+    }
+
+    #[test]
+    #[cfg(feature = "_test")]
+    fn post_redirect_keeps_explicit_content_type() {
+        use crate::transport::set_handler_cb;
+
+        set_handler_cb("/form", 302, &[("Location", "/result")], &[], |req| {
+            assert_eq!(req.headers().get_all("content-type").iter().count(), 1);
+            assert_eq!(req.headers()["content-type"], "application/custom");
+        });
+        set_handler_cb("/result", 200, &[], &[], |req| {
+            assert_eq!(req.method(), "GET");
+            assert_eq!(req.headers()["content-type"], "application/custom");
+        });
+
+        let res = post("http://example.org/form")
+            .content_type("application/custom")
+            .send_form([("key", "value")])
+            .unwrap();
+        assert_eq!(res.status(), 200);
     }
 
     #[test]

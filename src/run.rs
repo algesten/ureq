@@ -332,6 +332,9 @@ fn add_headers(
     } else {
         Some(body.body_mode()?)
     };
+    let content_type = body
+        .take_content_type()
+        .filter(|_| !headers.has_content_type());
     let has_header_accept_enc = headers.has_accept_encoding();
     let has_header_ua = headers.has_user_agent();
     let has_header_accept = headers.has_accept();
@@ -379,6 +382,11 @@ fn add_headers(
                 call.header(header::ACCEPT_ENCODING, value)?;
             }
         }
+    }
+
+    // Keep the body's default off the original request so redirects don't inherit it.
+    if let Some(value) = content_type {
+        call.header(header::CONTENT_TYPE, value)?;
     }
 
     if let Some(send_body_mode) = send_body_mode {

@@ -12,7 +12,6 @@ use crate::http;
 use crate::query::form_url_enc;
 use crate::query::{QueryParam, parse_query_params};
 use crate::send_body::AsSendBody;
-use crate::util::HeaderMapExt;
 use crate::util::UriExt;
 use crate::util::private::Private;
 use crate::{Agent, Error, SendBody};
@@ -546,19 +545,9 @@ impl RequestBuilder<WithBody> {
     /// # Ok::<_, ureq::Error>(())
     /// ```
     pub fn send(self, data: impl AsSendBody) -> Result<Response<Body>, Error> {
-        let mut request = self.builder.body(())?;
+        let request = self.builder.body(())?;
         let mut data_ref = data;
-        let mut body = data_ref.as_body();
-
-        // Automatically set Content-Type if the body provides one and no Content-Type is already set
-        if let Some(content_type) = body.take_content_type() {
-            if !request.headers().has_content_type() {
-                request
-                    .headers_mut()
-                    .append(http::header::CONTENT_TYPE, content_type);
-            }
-        }
-
+        let body = data_ref.as_body();
         do_call(self.agent, request, self.query_extra, body)
     }
 

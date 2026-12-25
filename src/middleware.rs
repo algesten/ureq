@@ -9,6 +9,9 @@ use crate::{Agent, Body, Error, SendBody};
 
 /// Chained processing of request (and response).
 ///
+/// Middleware runs before ureq adds the body's default `Content-Type`.
+/// A value set by the caller or middleware takes precedence over that default.
+///
 /// # Middleware as `fn`
 ///
 /// The middleware trait is implemented for all functions that have the signature
