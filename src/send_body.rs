@@ -480,7 +480,10 @@ mod tests {
         // Fresh file: the whole length.
         let mut file_ref = &file;
         let mut body = file_ref.as_body();
-        assert!(matches!(body.body_mode(), Ok(BodyMode::LengthDelimited(10))));
+        assert!(matches!(
+            body.body_mode(),
+            Ok(BodyMode::LengthDelimited(10))
+        ));
 
         // Seeked or partially read file: only the remaining bytes, so the
         // declared Content-Length matches what will actually be sent.
