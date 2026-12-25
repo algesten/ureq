@@ -10,9 +10,10 @@ use crate::{Agent, Body, Error, SendBody};
 /// Chained processing of request (and response).
 ///
 /// Middleware runs before ureq adds the body's default `Content-Type`.
-/// Wrapping a body in a reader preserves its default. Middleware that changes
-/// the media type should set `Content-Type` explicitly. An explicit header
-/// takes precedence over the body's default.
+/// Reusing the request parts preserves that default when wrapping or buffering
+/// the body. A new body's own default takes precedence, and [`SendBody::none()`]
+/// clears the default. Set `Content-Type` explicitly when changing the media type
+/// of untyped bytes. An explicit header takes precedence over any default.
 ///
 /// # Middleware as `fn`
 ///
@@ -207,9 +208,9 @@ impl<'a> MiddlewareNext<'a> {
         #[derive(Clone)]
         struct DefaultContentType(http::HeaderValue);
 
-        // Reader wrappers keep the request parts but lose the body's metadata.
+        // Wrapping or buffering the body can discard its metadata.
         if let Some(default) = request.extensions_mut().remove::<DefaultContentType>() {
-            request.body_mut().restore_reader_content_type(default.0);
+            request.body_mut().restore_content_type(default.0);
         }
 
         if let Some(mw) = self.agent.config().middleware.chain.get(self.index) {

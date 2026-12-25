@@ -178,8 +178,8 @@ impl<'a> SendBody<'a> {
         self.size.as_ref().and_then(|r| r.as_ref().ok()).copied()
     }
 
-    pub(crate) fn restore_reader_content_type(&mut self, value: HeaderValue) {
-        if matches!(self.inner, BodyInner::Reader(_) | BodyInner::OwnedReader(_)) {
+    pub(crate) fn restore_content_type(&mut self, value: HeaderValue) {
+        if !matches!(self.inner, BodyInner::None) {
             self.content_type.get_or_insert(value);
         }
     }
