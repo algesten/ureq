@@ -723,8 +723,7 @@ impl NoProxyEntry {
                     .to_ascii_lowercase(),
             ),
             u if u.ends_with(".") => Self::HostPrefix(u.to_ascii_lowercase()),
-            u if u.contains(':') => Self::ExactHost(strip_ipv6_brackets(u).to_ascii_lowercase()),
-            _ => Self::ExactHost(u.to_ascii_lowercase()),
+            _ => Self::ExactHost(exact_host(u).to_ascii_lowercase()),
         };
         Some(entry)
     }
@@ -733,8 +732,7 @@ impl NoProxyEntry {
         match self {
             NoProxyEntry::MatchAll => true,
             NoProxyEntry::ExactHost(pattern) => {
-                // Uri::host() keeps the brackets around IPv6 addresses.
-                let host = strip_ipv6_brackets(host);
+                let host = exact_host(host);
                 // Fast path: if host is already lowercase, do direct comparison
                 if host.chars().all(|c| !c.is_ascii_uppercase()) {
                     pattern == host
@@ -771,6 +769,14 @@ impl NoProxyEntry {
             }
         }
     }
+}
+
+fn exact_host(host: &str) -> &str {
+    // Uri::host() keeps the brackets even for non-IPv6 hosts like [localhost].
+    if host.starts_with('[') && host.contains(':') {
+        return strip_ipv6_brackets(host);
+    }
+    host
 }
 
 #[cfg(test)]
