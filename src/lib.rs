@@ -1068,6 +1068,35 @@ pub(crate) mod test {
     }
 
     #[test]
+    #[cfg(feature = "_test")]
+    fn middleware_replacing_request_drops_generated_content_type() {
+        use crate::middleware::MiddlewareNext;
+
+        transport::set_handler_cb("/replacement", 200, &[], &[], |req| {
+            assert_eq!(req.headers().get("content-type"), None);
+        });
+
+        for send_body in [false, true] {
+            let agent = Config::builder()
+                .middleware(move |req: Request<SendBody>, next: MiddlewareNext| {
+                    let replacement = if send_body {
+                        let body = SendBody::from_owned_reader(&b"raw"[..]);
+                        Request::post(req.uri()).body(body)?
+                    } else {
+                        Request::get(req.uri()).body(SendBody::none())?
+                    };
+                    next.handle(replacement)
+                })
+                .build()
+                .new_agent();
+            agent
+                .post("http://example.org/replacement")
+                .send_form([("key", "value")])
+                .unwrap();
+        }
+    }
+
+    #[test]
     fn redirect_max_with_error() {
         init_test_log();
         let agent: Agent = Config::builder().max_redirects(3).build().into();
