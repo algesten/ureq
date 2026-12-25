@@ -1,10 +1,31 @@
 # Unreleased
 
   * Match unbracketed IPv6 addresses in NO_PROXY, such as `::1` #1260
+  * Decode mixed-case content encodings, `x-gzip` and mixed-case text media types #1256
+  * Redact URIs in HTTPS-only and missing-scheme errors #1236
+  * Exclude IPv4-mapped addresses from IPv6-only resolution #1236
+  * Handle timeout deadlines beyond the clock range #1236
+  * Validate the user agent sent in proxy CONNECT requests #1236
+  * Omit cookie values from Agent debug output #1236
+  * Preserve upload scratch capacity alongside unread response bytes #1236
+  * Handle buffered final responses while awaiting 100 Continue #1236
+  * Propagate TLS transport write failures before connection reuse #1236
+  * Apply response body limits to compressed input as well as output #1236
+  * Reject proxy builder hosts that alter the parsed endpoint #1236
+  * Validate HTTP framing at the end of a Brotli stream #1236
+  * Enforce remaining TLS adapter deadlines #1236
+  * Return an I/O error when a resolver thread cannot start #1236
+  * Return TLS errors for unavailable provider configurations #1236
+  * Enforce the per-host pool limit when returning a connection #1236
+  * Avoid reparsing response heads on every transport read #1236
+  * Check cookie scope against the request URI #1236
+  * Honor explicit Cookie headers when using a cookie jar #1236
   * Forward plain HTTP via HTTP(S) proxies by default. Use `force_tunnel(true)` to keep using CONNECT #1242
   * Trim whitespace around NO_PROXY entries #1253
   * Recognize quoted and mixed-case `charset` parameters in Content-Type #1250
   * Escape quotes and newlines in multipart field names and filenames #1255
+  * Return an error when a request body is shorter than its Content-Length #1258
+  * Avoid a panic when adding parameters to a non-ASCII query #1259
 
 # 3.6.0
 
