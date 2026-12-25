@@ -24,6 +24,7 @@
   * Recognize quoted and mixed-case `charset` parameters in Content-Type #1250
   * Escape quotes and newlines in multipart field names and filenames #1255
   * Return an error when a request body is shorter than its Content-Length #1258
+  * Avoid a panic when adding parameters to a non-ASCII query #1259
 
 # 3.6.0
 
