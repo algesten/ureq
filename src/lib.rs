@@ -942,6 +942,32 @@ pub(crate) mod test {
     }
 
     #[test]
+    #[cfg(feature = "_test")]
+    fn put_chunked_header_case_is_respected() {
+        use crate::transport::set_handler_cb;
+        init_test_log();
+        set_handler_cb("/put-chunked-case", 200, &[], b"ok", |req| {
+            let te: Vec<_> = req
+                .headers()
+                .get_all("transfer-encoding")
+                .iter()
+                .map(|v| v.to_str().unwrap().to_string())
+                .collect();
+            assert_eq!(te, ["Chunked"], "headers: {:?}", req.headers());
+            assert!(
+                req.headers().get("content-length").is_none(),
+                "Content-Length must not accompany Transfer-Encoding: {:?}",
+                req.headers()
+            );
+        });
+        let mut res = put("http://example.org/put-chunked-case")
+            .header("Transfer-Encoding", "Chunked")
+            .send(&[0_u8; 100])
+            .unwrap();
+        res.body_mut().read_to_string().unwrap();
+    }
+
+    #[test]
     fn simple_get() {
         init_test_log();
         let mut res = get("http://httpbin.org/get").call().unwrap();

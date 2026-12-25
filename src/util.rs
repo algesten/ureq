@@ -380,9 +380,19 @@ impl HeaderMapExt for HeaderMap {
     }
 
     fn is_chunked(&self) -> bool {
-        self.get_str(TRANSFER_ENCODING)
-            .map(|v| v.contains("chunked"))
-            .unwrap_or(false)
+        // Transfer-Encoding is a list field of case-insensitive transfer
+        // codings, each possibly carrying parameters (RFC 9110 Sections
+        // 5.6.1 and 10.1.4), and may arrive on several header lines.
+        self.get_all(TRANSFER_ENCODING).iter().any(|value| {
+            value.to_str().is_ok_and(|value| {
+                value.split(',').any(|coding| {
+                    coding
+                        .split(';')
+                        .next()
+                        .is_some_and(|token| token.trim().eq_ignore_ascii_case("chunked"))
+                })
+            })
+        })
     }
 
     fn content_length(&self) -> Option<u64> {
@@ -472,6 +482,30 @@ mod tests {
             authority("https://127.0.0.1:8443/").host_bare(),
             "127.0.0.1"
         );
+    }
+
+    #[test]
+    fn is_chunked_reads_the_transfer_encoding_list() {
+        // Transfer codings are case-insensitive tokens in a list field
+        // (RFC 9110 Sections 5.6.1 and 10.1.4), possibly over several lines.
+        for (values, expected) in [
+            (vec!["chunked"], true),
+            (vec!["Chunked"], true),
+            (vec!["CHUNKED"], true),
+            (vec!["gzip, chunked"], true),
+            (vec!["gzip", "chunked"], true),
+            (vec!["chunked; ext=1"], true),
+            (vec!["gzip"], false),
+            (vec!["xchunked"], false),
+            (vec!["chunked-"], false),
+        ] {
+            let mut headers = HeaderMap::new();
+            for v in values {
+                headers.append(TRANSFER_ENCODING, HeaderValue::from_str(v).unwrap());
+            }
+            assert_eq!(headers.is_chunked(), expected, "{headers:?}");
+        }
+        assert!(!HeaderMap::new().is_chunked());
     }
 
     #[test]
