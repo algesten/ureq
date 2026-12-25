@@ -1097,6 +1097,30 @@ pub(crate) mod test {
     }
 
     #[test]
+    #[cfg(feature = "_test")]
+    fn middleware_removing_body_drops_generated_content_type() {
+        use crate::middleware::MiddlewareNext;
+
+        transport::set_handler_cb("/without-body", 200, &[], &[], |req| {
+            assert_eq!(req.method(), "GET");
+            assert_eq!(req.headers().get("content-type"), None);
+        });
+
+        let agent = Config::builder()
+            .middleware(|mut req: Request<SendBody>, next: MiddlewareNext| {
+                *req.method_mut() = http::Method::GET;
+                req.headers_mut().remove("content-type");
+                next.handle(req.map(|_| SendBody::none()))
+            })
+            .build()
+            .new_agent();
+        agent
+            .post("http://example.org/without-body")
+            .send_form([("key", "value")])
+            .unwrap();
+    }
+
+    #[test]
     fn redirect_max_with_error() {
         init_test_log();
         let agent: Agent = Config::builder().max_redirects(3).build().into();
