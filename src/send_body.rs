@@ -478,13 +478,15 @@ mod tests {
         let (path, mut file) = temp_file("seeked", b"0123456789");
 
         // Fresh file: the whole length.
-        let mut body = (&file).as_body();
+        let mut file_ref = &file;
+        let mut body = file_ref.as_body();
         assert!(matches!(body.body_mode(), Ok(BodyMode::LengthDelimited(10))));
 
         // Seeked or partially read file: only the remaining bytes, so the
         // declared Content-Length matches what will actually be sent.
         file.seek(SeekFrom::Start(4)).unwrap();
-        let mut body = (&file).as_body();
+        let mut file_ref = &file;
+        let mut body = file_ref.as_body();
         assert!(matches!(body.body_mode(), Ok(BodyMode::LengthDelimited(6))));
 
         file.seek(SeekFrom::End(0)).unwrap();
@@ -500,7 +502,8 @@ mod tests {
         // /dev/null reports a metadata length of 0; declaring that as the
         // Content-Length would truncate whatever such a file produces.
         let file = File::open("/dev/null").unwrap();
-        let mut body = (&file).as_body();
+        let mut file_ref = &file;
+        let mut body = file_ref.as_body();
         assert!(matches!(body.body_mode(), Ok(BodyMode::Chunked)));
     }
 }
