@@ -722,8 +722,15 @@ impl NoProxyEntry {
                     .collect::<String>()
                     .to_ascii_lowercase(),
             ),
-            u if u.ends_with(".") => Self::HostPrefix(u.to_ascii_lowercase()),
-            _ => Self::ExactHost(exact_host(u).to_ascii_lowercase()),
+            // A trailing dot is the root label of the same FQDN, so
+            // `example.com.` is an exact host, not a prefix pattern that
+            // would also match `example.com.evil.com`.
+            _ => Self::ExactHost(
+                exact_host(u)
+                    .strip_suffix('.')
+                    .unwrap_or_else(|| exact_host(u))
+                    .to_ascii_lowercase(),
+            ),
         };
         Some(entry)
     }
@@ -733,6 +740,7 @@ impl NoProxyEntry {
             NoProxyEntry::MatchAll => true,
             NoProxyEntry::ExactHost(pattern) => {
                 let host = exact_host(host);
+                let host = host.strip_suffix('.').unwrap_or(host);
                 // Fast path: if host is already lowercase, do direct comparison
                 if host.chars().all(|c| !c.is_ascii_uppercase()) {
                     pattern == host
@@ -975,6 +983,20 @@ mod tests {
         assert!(!is_no_proxy(&p, "127.0.0.2"));
         assert!(!is_no_proxy(&p, "api.internal.com.evil.com"));
         assert!(!is_no_proxy(&p, "docs.rs"));
+    }
+
+    #[test]
+    fn no_proxy_trailing_dot_is_exact_host() {
+        // A trailing dot is the root label of the same FQDN, not a prefix
+        // pattern: `example.com.` must not bypass the proxy for hosts under
+        // a different domain such as `example.com.evil.com`.
+        for entry in ["example.com", "example.com."] {
+            let no_proxy = NoProxy::parse_env(entry);
+            assert!(no_proxy.is_no_proxy("example.com"), "{entry}");
+            assert!(no_proxy.is_no_proxy("example.com."), "{entry}");
+            assert!(!no_proxy.is_no_proxy("example.com.evil.com"), "{entry}");
+            assert!(!no_proxy.is_no_proxy("api.example.com"), "{entry}");
+        }
     }
 
     #[test]
