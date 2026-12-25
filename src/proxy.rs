@@ -9,7 +9,7 @@ use http::Uri;
 
 use crate::Error;
 use crate::http;
-use crate::util::{AuthorityExt, DebugUri};
+use crate::util::{AuthorityExt, DebugUri, strip_ipv6_brackets};
 
 #[cfg(all(windows, feature = "win-system-proxy"))]
 const REGISTRY_PATH: &str = r#"Software\Microsoft\Windows\CurrentVersion\Internet Settings"#;
@@ -704,8 +704,6 @@ impl NoProxy {
     }
 
     pub fn is_no_proxy(&self, host: &str) -> bool {
-        // Uri::host() keeps the brackets around IPv6 addresses.
-        let host = host.trim_matches(['[', ']']);
         self.inner.iter().any(|entry| entry.matches(host))
     }
 }
@@ -725,7 +723,8 @@ impl NoProxyEntry {
                     .to_ascii_lowercase(),
             ),
             u if u.ends_with(".") => Self::HostPrefix(u.to_ascii_lowercase()),
-            _ => Self::ExactHost(u.trim_matches(['[', ']']).to_ascii_lowercase()),
+            u if u.contains(':') => Self::ExactHost(strip_ipv6_brackets(u).to_ascii_lowercase()),
+            _ => Self::ExactHost(u.to_ascii_lowercase()),
         };
         Some(entry)
     }
@@ -734,6 +733,8 @@ impl NoProxyEntry {
         match self {
             NoProxyEntry::MatchAll => true,
             NoProxyEntry::ExactHost(pattern) => {
+                // Uri::host() keeps the brackets around IPv6 addresses.
+                let host = strip_ipv6_brackets(host);
                 // Fast path: if host is already lowercase, do direct comparison
                 if host.chars().all(|c| !c.is_ascii_uppercase()) {
                     pattern == host
@@ -980,6 +981,16 @@ mod tests {
                 .unwrap();
             assert!(p.is_no_proxy(&uri), "{entry}");
         }
+    }
+
+    #[test]
+    fn no_proxy_only_strips_paired_ipv6_brackets_for_exact_matches() {
+        let host = "[::1]";
+        for entry in ["[::1", "::1]", "[[::1]]", "::1*"] {
+            assert!(!NoProxy::parse_env(entry).is_no_proxy(host), "{entry}");
+        }
+        assert!(NoProxy::parse_env("[::*").is_no_proxy(host));
+        assert!(!NoProxy::parse_env("[localhost]").is_no_proxy("localhost"));
     }
 
     #[test]
