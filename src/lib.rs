@@ -1044,6 +1044,30 @@ pub(crate) mod test {
     }
 
     #[test]
+    #[cfg(all(feature = "_test", feature = "multipart"))]
+    fn middleware_wrapping_reader_keeps_multipart_content_type() {
+        use crate::middleware::MiddlewareNext;
+        use crate::unversioned::multipart::Form;
+
+        let form = Form::new().text("key", "value");
+        let expected = format!("multipart/form-data; boundary={}", form.boundary());
+        transport::set_handler_cb("/upload", 200, &[], &[], move |req| {
+            assert_eq!(req.headers()["content-type"], expected);
+        });
+
+        let agent = Config::builder()
+            .middleware(|req: Request<SendBody>, next: MiddlewareNext| {
+                let (parts, body) = req.into_parts();
+                let mut reader = body.into_reader();
+                let body = SendBody::from_reader(&mut reader);
+                next.handle(Request::from_parts(parts, body))
+            })
+            .build()
+            .new_agent();
+        agent.post("http://example.org/upload").send(form).unwrap();
+    }
+
+    #[test]
     fn redirect_max_with_error() {
         init_test_log();
         let agent: Agent = Config::builder().max_redirects(3).build().into();
