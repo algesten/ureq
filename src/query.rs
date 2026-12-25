@@ -104,6 +104,8 @@ impl<'a> QueryParam<'a> {
 }
 
 pub(crate) fn parse_query_params(query_string: &str) -> impl Iterator<Item = QueryParam<'_>> {
+    // Since http 1.3.0, Uri accepts UTF-8 in the query. A character can span
+    // multiple bytes, so we need byte offsets to slice the original query.
     QueryParamIterator(query_string, query_string.char_indices())
 }
 
