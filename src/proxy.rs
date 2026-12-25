@@ -991,6 +991,10 @@ mod tests {
         }
         assert!(NoProxy::parse_env("[::*").is_no_proxy(host));
         assert!(!NoProxy::parse_env("[localhost]").is_no_proxy("localhost"));
+        let uri = Uri::from_static("http://[localhost]/");
+        let host = uri.host().unwrap();
+        assert!(!NoProxy::parse_env("localhost").is_no_proxy(host));
+        assert!(NoProxy::parse_env("[localhost]").is_no_proxy(host));
     }
 
     #[test]
