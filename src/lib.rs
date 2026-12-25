@@ -1068,6 +1068,31 @@ pub(crate) mod test {
     }
 
     #[test]
+    #[cfg(all(feature = "_test", feature = "multipart"))]
+    fn middleware_buffering_body_keeps_multipart_content_type() {
+        use crate::middleware::MiddlewareNext;
+        use crate::unversioned::multipart::Form;
+        use std::io::Read;
+
+        let form = Form::new().text("key", "value");
+        let expected = format!("multipart/form-data; boundary={}", form.boundary());
+        transport::set_handler_cb("/relay", 200, &[], &[], move |req| {
+            assert_eq!(req.headers()["content-type"], expected);
+        });
+
+        let agent = Config::builder()
+            .middleware(|req: Request<SendBody>, next: MiddlewareNext| {
+                let (parts, body) = req.into_parts();
+                let mut bytes = Vec::new();
+                body.into_reader().read_to_end(&mut bytes)?;
+                next.handle(Request::from_parts(parts, bytes.as_body()))
+            })
+            .build()
+            .new_agent();
+        agent.post("http://example.org/relay").send(form).unwrap();
+    }
+
+    #[test]
     #[cfg(feature = "_test")]
     fn middleware_replacing_request_drops_generated_content_type() {
         use crate::middleware::MiddlewareNext;
