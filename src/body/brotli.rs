@@ -16,12 +16,15 @@ impl<R: io::Read> BrotliDecoder<R> {
 
 impl<R: io::Read> io::Read for BrotliDecoder<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.read_to_body_end(buf).map_err(|e| {
+        self.read_to_body_end(buf).or_else(|e| {
             if is_wrapped_ureq_error(&e) {
                 // If this already is a ureq::Error, like Timeout, pass it along.
-                e
+                Err(e)
+            } else if self.0.get_ref().is_empty() {
+                // No body to decompress, for example in the response to a HEAD request.
+                Ok(0)
             } else {
-                Error::Decompress("brotli", e).into_io()
+                Err(Error::Decompress("brotli", e).into_io())
             }
         })
     }
@@ -158,5 +161,38 @@ mod test {
             let err = res.body_mut().read_to_string().unwrap_err();
             assert!(matches!(err, Error::Decompress("brotli", _)), "{:?}", err);
         }
+    }
+
+    // A response can have a content-encoding without having a body.
+    #[test]
+    fn br_empty_body() {
+        init_test_log();
+
+        set_handler(
+            "/br_empty",
+            200,
+            &[("content-encoding", "br"), ("content-length", "0")],
+            b"",
+        );
+
+        let mut res = crate::get("https://my.test/br_empty").call().unwrap();
+        assert_eq!(res.body_mut().read_to_string().unwrap(), "");
+    }
+
+    // A body that is cut off before its first byte is not an empty body.
+    #[test]
+    fn br_missing_body() {
+        init_test_log();
+
+        set_handler(
+            "/br_missing",
+            200,
+            &[("content-encoding", "br"), ("content-length", "50")],
+            b"",
+        );
+
+        let mut res = crate::get("https://my.test/br_missing").call().unwrap();
+        let err = res.body_mut().read_to_string().unwrap_err();
+        assert!(matches!(err, Error::Decompress("brotli", _)), "{:?}", err);
     }
 }

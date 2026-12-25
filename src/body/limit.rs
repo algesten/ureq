@@ -7,6 +7,7 @@ pub(crate) struct LimitReader<R> {
     limit: u64,
     left: u64,
     exceeded: bool,
+    ended: bool,
 }
 
 impl<R> LimitReader<R> {
@@ -16,7 +17,14 @@ impl<R> LimitReader<R> {
             limit,
             left: limit,
             exceeded: false,
+            ended: false,
         }
+    }
+
+    /// Whether the end was reached without reading any data.
+    #[cfg(any(feature = "gzip", feature = "brotli"))]
+    pub fn is_empty(&self) -> bool {
+        self.ended && self.left == self.limit
     }
 }
 
@@ -35,6 +43,7 @@ impl<R: io::Read> io::Read for LimitReader<R> {
             // inner reader has more data, not when it is at the end.
             let mut probe = [0_u8; 1];
             if self.reader.read(&mut probe)? == 0 {
+                self.ended = true;
                 return Ok(0);
             }
             self.exceeded = true;
@@ -47,6 +56,7 @@ impl<R: io::Read> io::Read for LimitReader<R> {
         let n = self.reader.read(&mut buf[..max])?;
 
         self.left -= n as u64;
+        self.ended |= n == 0;
 
         Ok(n)
     }
