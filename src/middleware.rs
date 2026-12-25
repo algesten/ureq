@@ -10,7 +10,9 @@ use crate::{Agent, Body, Error, SendBody};
 /// Chained processing of request (and response).
 ///
 /// Middleware runs before ureq adds the body's default `Content-Type`.
-/// A value set by the caller or middleware takes precedence over that default.
+/// Wrapping a body in a reader preserves its default. Middleware that changes
+/// the media type should set `Content-Type` explicitly. An explicit header
+/// takes precedence over the body's default.
 ///
 /// # Middleware as `fn`
 ///
@@ -187,11 +189,16 @@ impl MiddlewareChain {
 pub struct MiddlewareNext<'a> {
     agent: &'a Agent,
     index: usize,
+    content_type: Option<http::HeaderValue>,
 }
 
 impl<'a> MiddlewareNext<'a> {
     pub(crate) fn new(agent: &'a Agent) -> Self {
-        MiddlewareNext { agent, index: 0 }
+        MiddlewareNext {
+            agent,
+            index: 0,
+            content_type: None,
+        }
     }
 
     /// Continue the middleware chain.
@@ -203,12 +210,18 @@ impl<'a> MiddlewareNext<'a> {
         request: http::Request<SendBody>,
     ) -> Result<http::Response<Body>, Error> {
         if let Some(mw) = self.agent.config().middleware.chain.get(self.index) {
-            // This middleware exists, run it.
+            // Keep the default in case middleware wraps the body in a reader.
+            if let Some(value) = request.body().content_type() {
+                self.content_type = Some(value.clone());
+            }
             self.index += 1;
             mw.handle(request, self)
         } else {
             // When chain is over, call the main run().
-            let (parts, body) = request.into_parts();
+            let (parts, mut body) = request.into_parts();
+            if let Some(value) = self.content_type.filter(|_| body.content_type().is_none()) {
+                body = body.with_content_type(value);
+            }
             let request = http::Request::from_parts(parts, ());
             run(self.agent, request, body)
         }

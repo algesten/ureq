@@ -178,6 +178,10 @@ impl<'a> SendBody<'a> {
         self.size.as_ref().and_then(|r| r.as_ref().ok()).copied()
     }
 
+    pub(crate) fn content_type(&self) -> Option<&HeaderValue> {
+        self.content_type.as_ref()
+    }
+
     /// Get the content type for this body, if any.
     pub(crate) fn take_content_type(&mut self) -> Option<HeaderValue> {
         self.content_type.take()
