@@ -189,16 +189,11 @@ impl MiddlewareChain {
 pub struct MiddlewareNext<'a> {
     agent: &'a Agent,
     index: usize,
-    content_type: Option<http::HeaderValue>,
 }
 
 impl<'a> MiddlewareNext<'a> {
     pub(crate) fn new(agent: &'a Agent) -> Self {
-        MiddlewareNext {
-            agent,
-            index: 0,
-            content_type: None,
-        }
+        MiddlewareNext { agent, index: 0 }
     }
 
     /// Continue the middleware chain.
@@ -207,20 +202,25 @@ impl<'a> MiddlewareNext<'a> {
     /// it is a valid choice for not wanting the request to execute.
     pub fn handle(
         mut self,
-        request: http::Request<SendBody>,
+        mut request: http::Request<SendBody>,
     ) -> Result<http::Response<Body>, Error> {
+        #[derive(Clone)]
+        struct DefaultContentType(http::HeaderValue);
+
         if let Some(mw) = self.agent.config().middleware.chain.get(self.index) {
-            // Keep the default in case middleware wraps the body in a reader.
-            if let Some(value) = request.body().content_type() {
-                self.content_type = Some(value.clone());
+            // Reader wrappers keep the request parts but lose the body's metadata.
+            if let Some(value) = request.body().content_type().cloned() {
+                request.extensions_mut().insert(DefaultContentType(value));
             }
             self.index += 1;
             mw.handle(request, self)
         } else {
             // When chain is over, call the main run().
-            let (parts, mut body) = request.into_parts();
-            if let Some(value) = self.content_type.filter(|_| body.content_type().is_none()) {
-                body = body.with_content_type(value);
+            let (mut parts, mut body) = request.into_parts();
+            if let Some(default) = parts.extensions.remove::<DefaultContentType>() {
+                if body.content_type().is_none() {
+                    body = body.with_content_type(default.0);
+                }
             }
             let request = http::Request::from_parts(parts, ());
             run(self.agent, request, body)
