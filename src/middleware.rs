@@ -207,8 +207,12 @@ impl<'a> MiddlewareNext<'a> {
         #[derive(Clone)]
         struct DefaultContentType(http::HeaderValue);
 
+        // Reader wrappers keep the request parts but lose the body's metadata.
+        if let Some(default) = request.extensions_mut().remove::<DefaultContentType>() {
+            request.body_mut().restore_reader_content_type(default.0);
+        }
+
         if let Some(mw) = self.agent.config().middleware.chain.get(self.index) {
-            // Reader wrappers keep the request parts but lose the body's metadata.
             if let Some(value) = request.body().content_type().cloned() {
                 request.extensions_mut().insert(DefaultContentType(value));
             }
@@ -216,12 +220,7 @@ impl<'a> MiddlewareNext<'a> {
             mw.handle(request, self)
         } else {
             // When chain is over, call the main run().
-            let (mut parts, mut body) = request.into_parts();
-            if let Some(default) = parts.extensions.remove::<DefaultContentType>() {
-                if body.content_type().is_none() {
-                    body = body.with_content_type(default.0);
-                }
-            }
+            let (parts, body) = request.into_parts();
             let request = http::Request::from_parts(parts, ());
             run(self.agent, request, body)
         }
