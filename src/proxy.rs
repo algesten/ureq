@@ -9,7 +9,7 @@ use http::Uri;
 
 use crate::Error;
 use crate::http;
-use crate::util::{AuthorityExt, DebugUri};
+use crate::util::{AuthorityExt, DebugUri, strip_ipv6_brackets};
 
 #[cfg(all(windows, feature = "win-system-proxy"))]
 const REGISTRY_PATH: &str = r#"Software\Microsoft\Windows\CurrentVersion\Internet Settings"#;
@@ -635,7 +635,8 @@ impl NoProxy {
     ///
     /// ## Supported Pattern Types
     ///
-    /// * **Exact match**: `localhost`, `127.0.0.1` - matches the exact hostname (case-insensitive)
+    /// * **Exact match**: `localhost`, `127.0.0.1`, `::1` - matches the exact hostname
+    ///   (case-insensitive). Brackets around an IPv6 address are optional.
     /// * **Wildcard suffix**: `*.example.com` - matches any subdomain of example.com
     /// * **Dot suffix**: `.example.com` - matches any subdomain of example.com (but not example.com itself)
     /// * **Match all**: `*` - bypasses proxy for all requests
@@ -722,7 +723,7 @@ impl NoProxyEntry {
                     .to_ascii_lowercase(),
             ),
             u if u.ends_with(".") => Self::HostPrefix(u.to_ascii_lowercase()),
-            _ => Self::ExactHost(u.to_ascii_lowercase()),
+            _ => Self::ExactHost(exact_host(u).to_ascii_lowercase()),
         };
         Some(entry)
     }
@@ -731,6 +732,7 @@ impl NoProxyEntry {
         match self {
             NoProxyEntry::MatchAll => true,
             NoProxyEntry::ExactHost(pattern) => {
+                let host = exact_host(host);
                 // Fast path: if host is already lowercase, do direct comparison
                 if host.chars().all(|c| !c.is_ascii_uppercase()) {
                     pattern == host
@@ -767,6 +769,14 @@ impl NoProxyEntry {
             }
         }
     }
+}
+
+fn exact_host(host: &str) -> &str {
+    // Uri::host() keeps the brackets even for non-IPv6 hosts like [localhost].
+    if host.starts_with('[') && host.contains(':') {
+        return strip_ipv6_brackets(host);
+    }
+    host
 }
 
 #[cfg(test)]
@@ -965,6 +975,32 @@ mod tests {
         assert!(!is_no_proxy(&p, "127.0.0.2"));
         assert!(!is_no_proxy(&p, "api.internal.com.evil.com"));
         assert!(!is_no_proxy(&p, "docs.rs"));
+    }
+
+    #[test]
+    fn no_proxy_ipv6_address_with_or_without_brackets() {
+        let uri = Uri::from_static("http://[fe80::a]/");
+        for entry in ["fe80::a", "[fe80::a]", "FE80::A"] {
+            let p = Proxy::builder(ProxyProtocol::Http)
+                .no_proxy(entry)
+                .build()
+                .unwrap();
+            assert!(p.is_no_proxy(&uri), "{entry}");
+        }
+    }
+
+    #[test]
+    fn no_proxy_only_strips_paired_ipv6_brackets_for_exact_matches() {
+        let host = "[::1]";
+        for entry in ["[::1", "::1]", "[[::1]]", "::1*"] {
+            assert!(!NoProxy::parse_env(entry).is_no_proxy(host), "{entry}");
+        }
+        assert!(NoProxy::parse_env("[::*").is_no_proxy(host));
+        assert!(!NoProxy::parse_env("[localhost]").is_no_proxy("localhost"));
+        let uri = Uri::from_static("http://[localhost]/");
+        let host = uri.host().unwrap();
+        assert!(!NoProxy::parse_env("localhost").is_no_proxy(host));
+        assert!(NoProxy::parse_env("[localhost]").is_no_proxy(host));
     }
 
     #[test]

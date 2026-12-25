@@ -1,5 +1,6 @@
 # Unreleased
 
+  * Match unbracketed IPv6 addresses in NO_PROXY, such as `::1` #1260
   * Decode mixed-case content encodings, `x-gzip` and mixed-case text media types #1256
   * Redact URIs in HTTPS-only and missing-scheme errors #1236
   * Exclude IPv4-mapped addresses from IPv6-only resolution #1236

@@ -47,11 +47,14 @@ impl AuthorityExt for Authority {
     // form. Consumers like rustls' `ServerName` expect the bare form and
     // reject the brackets, so strip them here.
     fn host_bare(&self) -> &str {
-        let host = self.host();
-        host.strip_prefix('[')
-            .and_then(|s| s.strip_suffix(']'))
-            .unwrap_or(host)
+        strip_ipv6_brackets(self.host())
     }
+}
+
+pub(crate) fn strip_ipv6_brackets(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host)
 }
 
 pub(crate) trait SchemeExt {
