@@ -1,6 +1,6 @@
-use std::borrow::Cow;
 use std::fmt;
 use std::io::Write;
+use std::net::SocketAddr;
 use ureq_proto::parser::try_parse_response;
 
 use http::{HeaderValue, StatusCode};
@@ -8,7 +8,7 @@ use http::{HeaderValue, StatusCode};
 use crate::Error;
 use crate::config::DEFAULT_USER_AGENT;
 use crate::http;
-use crate::transport::{Buffers, ConnectionDetails, Connector, Either};
+use crate::transport::{Buffers, ConnectionDetails, Connector, Either, ResolvedSocketAddrs};
 use crate::transport::{NextTimeout, Transport, TransportAdapter};
 use crate::util::{HeadScan, SchemeExt, UriExt};
 
@@ -44,27 +44,24 @@ impl<In: Transport> Connector<In> for ConnectProxyConnector {
         let target_addrs = &details.addrs;
 
         // Check if this host matches NO_PROXY
-        let is_no_proxy = details
-            .config
-            .proxy()
-            .map(|p| p.is_no_proxy(target))
-            .unwrap_or(false);
-
-        if is_no_proxy {
+        // unwrap is ok because connect_proxy_uri() above checks it.
+        let proxy = details.config.proxy().unwrap();
+        if proxy.is_no_proxy(target) {
             return Ok(None);
         }
 
         // Forwarding uses the request's headers. Only CONNECT writes the configured
-        // User-Agent separately, even when the request overrides it.
-        let forward = details.config.forward_proxy(target).is_some();
-        let user_agent = if forward {
+        // User-Agent and target authority separately.
+        let connect = if details.config.forward_proxy(target).is_some() {
             None
         } else {
-            details.config.user_agent().as_str(DEFAULT_USER_AGENT)
+            let user_agent = details.config.user_agent().as_str(DEFAULT_USER_AGENT);
+            if let Some(v) = user_agent {
+                HeaderValue::from_str(v).map_err(http::Error::from)?;
+            }
+            let authority = connect_authority(target, target_addrs, proxy.resolve_target())?;
+            Some((user_agent, authority))
         };
-        if let Some(v) = user_agent {
-            HeaderValue::from_str(v).map_err(http::Error::from)?;
-        }
 
         // TODO(martin): it's a bit weird to put the CONNECT proxy
         // resolver timeout as part of Timeout::Connect, but we don't
@@ -98,39 +95,18 @@ impl<In: Transport> Connector<In> for ConnectProxyConnector {
             return Err(Error::TlsRequired);
         }
 
-        // unwrap is ok because connect_proxy_uri() above checks it.
-        let proxy = details.config.proxy().unwrap();
-
         // Plain-HTTP forwarding: the request goes to the proxy in absolute-form, there is
         // no tunnel. The transport may be TLS to the proxy, but the target is plain HTTP.
-        if forward {
+        let Some((user_agent, target_authority)) = connect else {
             trace!("Forward plain HTTP via proxy");
             return Ok(Some(Either::B(transport)));
-        }
+        };
 
         let mut w = TransportAdapter::new(transport, details.current_time.clone());
         w.set_timeout_at(details.timeout, details.now);
 
-        target.ensure_valid_url()?;
-
-        // unwraps are ok because ensure_valid_url() checks it.
-        let mut target_host = Cow::Borrowed(target.host().unwrap());
-        let target_port = target
-            .port_u16()
-            .unwrap_or(target.scheme().unwrap().default_port().unwrap());
-
-        if proxy.resolve_target() {
-            // In run() we do the resolution of the target (proxied) host, at this
-            // point we should have at least one IP address.
-            //
-            // TODO(martin): On fail try more addresses
-            let resolved = target_addrs.first().expect("at least one resolved address");
-
-            target_host = Cow::Owned(resolved.to_string());
-        }
-
-        write!(w, "CONNECT {}:{} HTTP/1.1\r\n", target_host, target_port)?;
-        write!(w, "Host: {}:{}\r\n", target_host, target_port)?;
+        write!(w, "CONNECT {} HTTP/1.1\r\n", target_authority)?;
+        write!(w, "Host: {}\r\n", target_authority)?;
         if let Some(v) = user_agent {
             write!(w, "User-Agent: {}\r\n", v)?;
         }
@@ -181,6 +157,32 @@ impl<In: Transport> Connector<In> for ConnectProxyConnector {
         // might have TLS to the proxy, but it does not have TLS to the target yet.
         Ok(Some(Either::B(TunnelTransport(transport).boxed())))
     }
+}
+
+fn connect_authority(
+    target: &http::Uri,
+    target_addrs: &ResolvedSocketAddrs,
+    resolve_target: bool,
+) -> Result<String, Error> {
+    target.ensure_valid_url()?;
+
+    if resolve_target {
+        // In run() we do the resolution of the target (proxied) host, at this
+        // point we should have at least one IP address.
+        //
+        // TODO(martin): On fail try more addresses
+        let resolved = target_addrs.first().ok_or(Error::HostNotFound)?;
+        // Drop any IPv6 interface scope_id; it is local to this host.
+        let addr = SocketAddr::new(resolved.ip(), resolved.port());
+        return Ok(addr.to_string());
+    }
+
+    // unwraps are ok because ensure_valid_url() checks it.
+    let target_host = target.host().unwrap();
+    let target_port = target
+        .port_u16()
+        .unwrap_or(target.scheme().unwrap().default_port().unwrap());
+    Ok(format!("{target_host}:{target_port}"))
 }
 
 #[derive(Debug)]
@@ -383,5 +385,38 @@ mod test {
                 }
             }
         }
+    }
+
+    #[test]
+    fn resolve_target_without_addrs_returns_host_not_found() {
+        let state = Arc::new(Mutex::new(State::default()));
+        let resolver = TimedResolver(state.clone(), 0);
+        let config = Agent::config_builder()
+            .proxy(Some(
+                crate::Proxy::builder(crate::ProxyProtocol::Http)
+                    .host("127.0.0.1")
+                    .port(8080)
+                    .resolve_target(true)
+                    .build()
+                    .unwrap(),
+            ))
+            .build();
+        let uri = "https://example.test/".parse().unwrap();
+        let start = Instant::now();
+        let details = ConnectionDetails {
+            uri: &uri,
+            addrs: resolver.empty(),
+            config: &config,
+            request_level: false,
+            resolver: &resolver,
+            now: start,
+            timeout: NextTimeout::default(),
+            current_time: Arc::new(move || start),
+            run_connector: Arc::new(|_| unreachable!("proxy must not be contacted")),
+            register_shutdown: Arc::new(|_| Ok(())),
+        };
+        let result = ConnectProxyConnector::default().connect(&details, None::<()>);
+        assert!(matches!(result, Err(Error::HostNotFound)));
+        assert!(state.lock().unwrap().dns.is_empty());
     }
 }

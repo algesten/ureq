@@ -2,7 +2,7 @@
 // loopback proxy that records the raw requests it receives.
 
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6, TcpListener, TcpStream};
 use std::thread::{self, JoinHandle};
 
 use ureq::config::Config;
@@ -32,6 +32,7 @@ impl Resolver for LoopbackResolver {
 
 const OK_HELLO: &str = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello";
 const OK_WORLD: &str = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nworld";
+const ESTABLISHED: &str = "HTTP/1.1 200 Connection established\r\n\r\n";
 const FORBIDDEN: &str = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n";
 const PROXY_AUTH_REQUIRED: &str =
     "HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n";
@@ -297,4 +298,133 @@ fn redirect_does_not_carry_proxy_authorization() {
         direct[0]
     );
     assert_eq!(header(&direct[0], "proxy-authorization"), None);
+}
+
+#[derive(Debug)]
+struct FixedTargetResolver(SocketAddr);
+
+impl Resolver for FixedTargetResolver {
+    fn resolve(&self, uri: &Uri, _: &Config, _: NextTimeout) -> Result<ResolvedSocketAddrs, Error> {
+        let mut addrs = self.empty();
+        if uri.host() == Some("127.0.0.1") {
+            addrs.push(SocketAddr::from((
+                Ipv4Addr::LOCALHOST,
+                uri.port_u16().unwrap_or(80),
+            )));
+        } else {
+            addrs.push(self.0);
+        }
+        Ok(addrs)
+    }
+}
+
+fn agent_with_resolver(proxy: Proxy, resolver: impl Resolver) -> Agent {
+    let config = Agent::config_builder()
+        .proxy(Some(proxy))
+        .timeout_global(Some(std::time::Duration::from_secs(10)))
+        .build();
+    let connector = ().chain(ConnectProxyConnector::default()).chain(TcpConnector::default());
+    Agent::with_parts(config, connector, resolver)
+}
+
+#[test]
+fn connect_resolve_target_sends_single_port_authority() {
+    let cases = [
+        (
+            "https://target.test/",
+            SocketAddr::from((Ipv4Addr::new(203, 0, 113, 10), 443)),
+            "203.0.113.10:443",
+        ),
+        (
+            "https://target.test:8443/",
+            SocketAddr::from((Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1), 8443)),
+            "[2001:db8::1]:8443",
+        ),
+        (
+            "https://target.test/",
+            SocketAddr::V6(SocketAddrV6::new(
+                Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1),
+                443,
+                0,
+                7,
+            )),
+            "[fe80::1]:443",
+        ),
+        (
+            "https://target.test/",
+            SocketAddr::from((Ipv4Addr::new(203, 0, 113, 10), 9443)),
+            "203.0.113.10:9443",
+        ),
+    ];
+
+    for (url, resolved, expected_authority) in cases {
+        let (address, server) = proxy_server(vec![FORBIDDEN]);
+        let proxy = Proxy::builder(ProxyProtocol::Http)
+            .host("127.0.0.1")
+            .port(address.port())
+            .resolve_target(true)
+            .build()
+            .unwrap();
+        let agent = agent_with_resolver(proxy, FixedTargetResolver(resolved));
+
+        let err = agent.get(url).call().unwrap_err();
+        assert!(matches!(err, Error::ConnectProxyFailed(_)), "{err:?}");
+
+        let requests = server.join().unwrap();
+        let expected_line = format!("CONNECT {expected_authority} HTTP/1.1\r\n");
+        assert!(
+            requests[0].starts_with(&expected_line),
+            "expected {expected_line:?}, got {:?}",
+            requests[0]
+        );
+        assert_eq!(header(&requests[0], "host"), Some(expected_authority));
+    }
+}
+
+#[test]
+fn connect_force_tunnel_with_resolve_target_preserves_inner_host() {
+    let (address, server) = proxy_server(vec![ESTABLISHED, OK_HELLO]);
+    let proxy = Proxy::builder(ProxyProtocol::Http)
+        .host("127.0.0.1")
+        .port(address.port())
+        .force_tunnel(true)
+        .resolve_target(true)
+        .build()
+        .unwrap();
+    let resolved = SocketAddr::from((Ipv4Addr::new(203, 0, 113, 20), 8080));
+    let agent = agent_with_resolver(proxy, FixedTargetResolver(resolved));
+
+    let mut res = agent.get("http://target.test:8080/tunnel").call().unwrap();
+    assert_eq!(res.body_mut().read_to_string().unwrap(), "hello");
+
+    let requests = server.join().unwrap();
+    assert!(
+        requests[0].starts_with("CONNECT 203.0.113.20:8080 HTTP/1.1\r\n"),
+        "{}",
+        requests[0]
+    );
+    assert_eq!(header(&requests[0], "host"), Some("203.0.113.20:8080"));
+    assert!(
+        requests[1].starts_with("GET /tunnel HTTP/1.1\r\n"),
+        "{}",
+        requests[1]
+    );
+    assert_eq!(header(&requests[1], "host"), Some("target.test:8080"));
+}
+
+#[test]
+fn connect_without_resolve_target_brackets_ipv6_literal() {
+    let (address, server) = proxy_server(vec![FORBIDDEN]);
+    let agent = agent(proxy(address, false));
+
+    let err = agent.get("https://[::1]/").call().unwrap_err();
+    assert!(matches!(err, Error::ConnectProxyFailed(_)), "{err:?}");
+
+    let requests = server.join().unwrap();
+    assert!(
+        requests[0].starts_with("CONNECT [::1]:443 HTTP/1.1\r\n"),
+        "{}",
+        requests[0]
+    );
+    assert_eq!(header(&requests[0], "host"), Some("[::1]:443"));
 }
