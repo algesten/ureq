@@ -140,12 +140,14 @@ impl Read for OneByte {
 
 #[test]
 fn file_not_at_the_start() {
+    // The declared length counts from the cursor, so only the remaining
+    // bytes are promised and sent.
     let (result, body) = send(None, hello_file("at-the-end", 5));
-    assert_ends_early(result);
+    result.unwrap();
     assert_eq!(body, "");
 
     let (result, body) = send(None, hello_file("in-the-middle", 2));
-    assert_ends_early(result);
+    result.unwrap();
     assert_eq!(body, "llo");
 }
 
