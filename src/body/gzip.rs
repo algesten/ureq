@@ -16,12 +16,15 @@ impl<R: io::Read> GzipDecoder<R> {
 
 impl<R: io::Read> io::Read for GzipDecoder<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.0.read(buf).map_err(|e| {
+        self.0.read(buf).or_else(|e| {
             if is_wrapped_ureq_error(&e) {
                 // If this already is a ureq::Error, like Timeout, pass it along.
-                e
+                Err(e)
+            } else if self.0.get_ref().is_empty() {
+                // No body to decompress, for example in the response to a HEAD request.
+                Ok(0)
             } else {
-                Error::Decompress("gzip", e).into_io()
+                Err(Error::Decompress("gzip", e).into_io())
             }
         })
     }
@@ -29,9 +32,9 @@ impl<R: io::Read> io::Read for GzipDecoder<R> {
 
 #[cfg(all(test, feature = "_test"))]
 mod test {
-    use crate::Agent;
     use crate::test::init_test_log;
     use crate::transport::set_handler;
+    use crate::{Agent, Error};
 
     // Test that a stream gets returned to the pool if it is gzip encoded and the gzip
     // decoder reads the exact amount from a chunked stream, not past the 0. This
@@ -139,5 +142,53 @@ mod test {
         // Body must be the decompressed original
         let body = res.body_mut().read_to_string().unwrap();
         assert_eq!(body, "{\"hello\":\"world\"}");
+    }
+
+    // A response can have a content-encoding without having a body.
+    #[test]
+    fn gz_empty_body() {
+        init_test_log();
+
+        let headers = &[("content-encoding", "gzip")];
+        set_handler(
+            "/gz_head",
+            200,
+            &[headers[0], ("content-length", "50")],
+            b"",
+        );
+        set_handler("/gz_304", 304, headers, b"");
+        set_handler("/gz_zero", 200, &[headers[0], ("content-length", "0")], b"");
+        set_handler(
+            "/gz_chunked",
+            200,
+            &[headers[0], ("transfer-encoding", "chunked")],
+            b"0\r\n\r\n",
+        );
+
+        let mut head = crate::head("https://my.test/gz_head").call().unwrap();
+        assert_eq!(head.body_mut().read_to_string().unwrap(), "");
+
+        for path in ["/gz_304", "/gz_zero", "/gz_chunked"] {
+            let uri = format!("https://my.test{path}");
+            let mut res = crate::get(uri).call().unwrap();
+            assert_eq!(res.body_mut().read_to_string().unwrap(), "", "{path}");
+        }
+    }
+
+    // A body that is cut off before its first byte is not an empty body.
+    #[test]
+    fn gz_missing_body() {
+        init_test_log();
+
+        set_handler(
+            "/gz_missing",
+            200,
+            &[("content-encoding", "gzip"), ("content-length", "50")],
+            b"",
+        );
+
+        let mut res = crate::get("https://my.test/gz_missing").call().unwrap();
+        let err = res.body_mut().read_to_string().unwrap_err();
+        assert!(matches!(err, Error::Decompress("gzip", _)), "{:?}", err);
     }
 }

@@ -25,6 +25,7 @@
   * Escape quotes and newlines in multipart field names and filenames #1255
   * Return an error when a request body is shorter than its Content-Length #1258
   * Avoid a panic when adding parameters to a non-ASCII query #1259
+  * Read an empty body with a gzip or brotli Content-Encoding as empty instead of failing #NNNN
 
 # 3.6.0
 
