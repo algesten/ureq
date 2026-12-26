@@ -1,5 +1,6 @@
 # Unreleased
 
+  * Preserve Content-Encoding and Content-Length on HEAD and 304 responses #1269
   * Count file uploads from the current position and send pipes chunked #1261
   * Match unbracketed IPv6 addresses in NO_PROXY, such as `::1` #1260
   * Decode mixed-case content encodings, `x-gzip` and mixed-case text media types #1256
