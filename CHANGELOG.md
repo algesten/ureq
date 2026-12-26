@@ -3,6 +3,7 @@
   * Preserve Content-Encoding and Content-Length on HEAD and 304 responses #1269
   * Count file uploads from the current position and send pipes chunked #1261
   * Match unbracketed IPv6 addresses in NO_PROXY, such as `::1` #1260
+  * Treat a trailing dot in NO_PROXY as an exact host match. Use `192.168.*` for prefixes #1265
   * Decode mixed-case content encodings, `x-gzip` and mixed-case text media types #1256
   * Redact URIs in HTTPS-only and missing-scheme errors #1236
   * Exclude IPv4-mapped addresses from IPv6-only resolution #1236

@@ -722,7 +722,6 @@ impl NoProxyEntry {
                     .collect::<String>()
                     .to_ascii_lowercase(),
             ),
-            u if u.ends_with(".") => Self::HostPrefix(u.to_ascii_lowercase()),
             _ => Self::ExactHost(exact_host(u).to_ascii_lowercase()),
         };
         Some(entry)
@@ -776,7 +775,7 @@ fn exact_host(host: &str) -> &str {
     if host.starts_with('[') && host.contains(':') {
         return strip_ipv6_brackets(host);
     }
-    host
+    host.strip_suffix('.').unwrap_or(host)
 }
 
 #[cfg(test)]
@@ -975,6 +974,28 @@ mod tests {
         assert!(!is_no_proxy(&p, "127.0.0.2"));
         assert!(!is_no_proxy(&p, "api.internal.com.evil.com"));
         assert!(!is_no_proxy(&p, "docs.rs"));
+    }
+
+    #[test]
+    fn no_proxy_trailing_dot_is_exact_host() {
+        // A trailing dot is the root label of the same FQDN, not a prefix
+        // pattern: `example.com.` must not bypass the proxy for hosts under
+        // a different domain such as `example.com.evil.com`.
+        for entry in ["example.com", "example.com."] {
+            let no_proxy = NoProxy::parse_env(entry);
+            assert!(no_proxy.is_no_proxy("example.com"), "{entry}");
+            assert!(no_proxy.is_no_proxy("example.com."), "{entry}");
+            assert!(!no_proxy.is_no_proxy("example.com.evil.com"), "{entry}");
+            assert!(!no_proxy.is_no_proxy("api.example.com"), "{entry}");
+        }
+    }
+
+    #[test]
+    fn no_proxy_explicit_prefix() {
+        let no_proxy = NoProxy::parse_env("example.com.*,192.168.*");
+        assert!(no_proxy.is_no_proxy("example.com.test"));
+        assert!(no_proxy.is_no_proxy("192.168.1.1"));
+        assert!(!no_proxy.is_no_proxy("example.com"));
     }
 
     #[test]
