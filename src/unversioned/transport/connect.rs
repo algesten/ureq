@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::fmt;
 use std::io::Write;
+use std::net::IpAddr;
 use ureq_proto::parser::try_parse_response;
 
 use http::{HeaderValue, StatusCode};
@@ -115,7 +116,7 @@ impl<In: Transport> Connector<In> for ConnectProxyConnector {
 
         // unwraps are ok because ensure_valid_url() checks it.
         let mut target_host = Cow::Borrowed(target.host().unwrap());
-        let target_port = target
+        let mut target_port = target
             .port_u16()
             .unwrap_or(target.scheme().unwrap().default_port().unwrap());
 
@@ -126,7 +127,11 @@ impl<In: Transport> Connector<In> for ConnectProxyConnector {
             // TODO(martin): On fail try more addresses
             let resolved = target_addrs.first().expect("at least one resolved address");
 
-            target_host = Cow::Owned(resolved.to_string());
+            target_host = Cow::Owned(match resolved.ip() {
+                IpAddr::V4(ip) => ip.to_string(),
+                IpAddr::V6(ip) => format!("[{ip}]"),
+            });
+            target_port = resolved.port();
         }
 
         write!(w, "CONNECT {}:{} HTTP/1.1\r\n", target_host, target_port)?;

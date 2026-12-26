@@ -22,6 +22,10 @@ impl Resolver for LoopbackResolver {
             return Err(Error::HostNotFound);
         }
         let mut addrs = self.empty();
+        if uri.host() == Some("ipv6.test") {
+            addrs.push("[::1]:9443".parse().unwrap());
+            return Ok(addrs);
+        }
         addrs.push(SocketAddr::from((
             [127, 0, 0, 1],
             uri.port_u16().unwrap_or(80),
@@ -182,6 +186,29 @@ fn https_target_still_uses_connect() {
         "{}",
         requests[0]
     );
+}
+
+#[test]
+fn connect_resolve_target_sends_single_port_authority() {
+    for (url, expected) in [
+        ("https://target.test:8443/", "127.0.0.1:8443"),
+        ("https://ipv6.test/", "[::1]:9443"),
+    ] {
+        let (address, server) = proxy_server(vec![FORBIDDEN]);
+        let proxy = Proxy::builder(ProxyProtocol::Http)
+            .host("127.0.0.1")
+            .port(address.port())
+            .resolve_target(true)
+            .build()
+            .unwrap();
+
+        let err = agent(proxy).get(url).call().unwrap_err();
+        assert!(matches!(err, Error::ConnectProxyFailed(_)), "{err:?}");
+
+        let requests = server.join().unwrap();
+        assert!(requests[0].starts_with(&format!("CONNECT {expected} HTTP/1.1\r\n")));
+        assert_eq!(header(&requests[0], "host"), Some(expected));
+    }
 }
 
 #[test]
