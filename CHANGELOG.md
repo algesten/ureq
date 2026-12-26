@@ -2,6 +2,7 @@
 
   * Read text bodies in chunks larger than 8 bytes #1270
   * Fix text bodies ending early when input decodes to nothing #1272
+  * Alternate between IPv6 and IPv4 addresses when connecting #1271
 
 # 3.6.1
 

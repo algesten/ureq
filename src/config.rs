@@ -1160,7 +1160,7 @@ impl IpFamily {
         iter.filter(move |a| self.is_wanted(a))
     }
 
-    fn is_wanted(&self, addr: &SocketAddr) -> bool {
+    pub(crate) fn is_wanted(&self, addr: &SocketAddr) -> bool {
         match self {
             IpFamily::Any => true,
             IpFamily::Ipv4Only => addr.is_ipv4(),

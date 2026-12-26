@@ -3,9 +3,9 @@ mod read;
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::sync::{Arc, Weak};
-use std::{fmt, io, time};
+use std::{fmt, io, iter, time};
 
-use crate::config::Config;
+use crate::config::{Config, IpFamily};
 use crate::unversioned::transport::time::Instant;
 use crate::util::IoResultExt;
 use crate::{Error, Timeout};
@@ -128,7 +128,7 @@ fn try_connect_with<T>(
 
     let remaining = || timeout.remaining_at(start, current_time()).check();
 
-    for addr in addrs {
+    for addr in alternate_families(addrs) {
         let left = remaining()?;
         // Keep the geometric allocation, capped by the total time still available.
         let per_addr = timeout.not_zero().map(|t| {
@@ -163,6 +163,30 @@ fn try_connect_with<T>(
             "Connection refused",
         ))
     }))
+}
+
+/// Alternate between IPv6 and IPv4 addresses, starting with the family of the
+/// resolver's first address. The order within each family is preserved.
+///
+/// Without this, a host with several IPv6 addresses on a network without IPv6
+/// uses up most of the budget before the first IPv4 address is tried (#1266).
+/// See also RFC 8305, section 4.
+fn alternate_families(addrs: &[SocketAddr]) -> impl Iterator<Item = &SocketAddr> {
+    let is_ipv6 = |addr: &SocketAddr| IpFamily::Ipv6Only.is_wanted(addr);
+    let first_is_ipv6 = addrs.first().is_some_and(is_ipv6);
+
+    let mut first = addrs.iter().filter(move |a| is_ipv6(a) == first_is_ipv6);
+    let mut second = addrs.iter().filter(move |a| is_ipv6(a) != first_is_ipv6);
+
+    let mut use_first = false;
+    iter::from_fn(move || {
+        use_first = !use_first;
+        if use_first {
+            first.next().or_else(|| second.next())
+        } else {
+            second.next().or_else(|| first.next())
+        }
+    })
 }
 
 /// Whether a failed connect concerns only the address tried, meaning the next
@@ -615,6 +639,61 @@ mod test {
         );
         assert_eq!(attempts, 2);
         assert!(matches!(result, Err(Error::Timeout(Timeout::Connect))));
+    }
+
+    #[test]
+    fn address_families_alternate() {
+        // The order of the resolver and the expected order of the attempts.
+        for (resolved, expected) in [
+            // IPv6 first
+            (
+                &["[::1]:1", "[::2]:1", "[::3]:1", "1.0.0.1:1", "1.0.0.2:1"][..],
+                &["[::1]:1", "1.0.0.1:1", "[::2]:1", "1.0.0.2:1", "[::3]:1"][..],
+            ),
+            // IPv4 first
+            (
+                &["1.0.0.1:1", "1.0.0.2:1", "1.0.0.3:1", "[::1]:1"],
+                &["1.0.0.1:1", "[::1]:1", "1.0.0.2:1", "1.0.0.3:1"],
+            ),
+            // A single family
+            (&["[::2]:1", "[::1]:1"], &["[::2]:1", "[::1]:1"]),
+            // An IPv4-mapped address is reached over IPv4
+            (
+                &["[::ffff:1.0.0.1]:1", "1.0.0.2:1", "[::1]:1"],
+                &["[::ffff:1.0.0.1]:1", "[::1]:1", "1.0.0.2:1"],
+            ),
+        ] {
+            let mut addrs = ResolvedSocketAddrs::from_fn(|_| SocketAddr::from(([0, 0, 0, 0], 0)));
+            for addr in resolved {
+                addrs.push(addr.parse().unwrap());
+            }
+            let start = Instant::now();
+            let mut attempts = Vec::new();
+            let result: Result<(), Error> = try_connect_with(
+                &addrs,
+                start,
+                NextTimeout {
+                    after: Duration::from_secs((1 << resolved.len()) - 1),
+                    reason: Timeout::Connect,
+                    ..NextTimeout::default()
+                },
+                move || start,
+                |addr, budget| {
+                    attempts.push((addr.to_string(), budget.unwrap().as_secs()));
+                    Err(Error::Timeout(Timeout::Connect))
+                },
+            );
+            assert!(matches!(result, Err(Error::Timeout(Timeout::Connect))));
+
+            // Each attempt still gets half the time of the previous one: 16, 8, 4, 2 and 1 s.
+            let budgets = (0..resolved.len()).rev().map(|i| 1 << i);
+            let expected: Vec<_> = expected
+                .iter()
+                .map(|a| a.to_string())
+                .zip(budgets)
+                .collect();
+            assert_eq!(attempts, expected);
+        }
     }
 
     #[test]
