@@ -207,6 +207,8 @@ fn call_run(
 
     let mut connection = connect(agent, config, request_level, &uri, timings)?;
 
+    let is_head = call.method() == Method::HEAD;
+    let is_connect = call.method() == Method::CONNECT;
     let mut call = call.proceed();
 
     if log_enabled!(log::Level::Debug) {
@@ -239,6 +241,13 @@ fn call_run(
         timings,
         is_following_redirects,
     )?;
+
+    // HEAD and 304 can describe the transfer coding of a hypothetical GET.
+    // A successful CONNECT switches to a tunnel (RFC 9112 section 6.3).
+    let tunnel = is_connect && response.status().is_success();
+    if !is_head && !tunnel && response.status() != http::StatusCode::NOT_MODIFIED {
+        check_transfer_encoding(&response)?;
+    }
 
     debug!("{:?}", DebugResponse(&response));
 
@@ -690,6 +699,30 @@ fn recv_response(
 
     timings.record_time(Timeout::RecvResponse);
     Ok((response, call.proceed().unwrap()))
+}
+
+fn check_transfer_encoding(response: &Response<()>) -> Result<(), Error> {
+    let headers = response.headers();
+    if !headers.contains_key(header::TRANSFER_ENCODING) {
+        return Ok(());
+    }
+
+    // ureq-proto dechunks the body but leaves other transfer codings in place.
+    // Our compression decoders only handle Content-Encoding.
+    let mut codings = headers
+        .get_all(header::TRANSFER_ENCODING)
+        .iter()
+        .flat_map(|v| v.as_bytes().split(|&b| b == b','))
+        .map(|v| v.trim_ascii())
+        .filter(|v| !v.is_empty());
+    let chunked = codings
+        .next()
+        .is_some_and(|v| v.eq_ignore_ascii_case(b"chunked"));
+    if response.version() == http::Version::HTTP_11 && chunked && codings.next().is_none() {
+        return Ok(());
+    }
+
+    Err(ureq_proto::Error::BadHeader("unsupported response transfer-encoding".into()).into())
 }
 
 fn handle_redirect(mut call: Call<Redirect>, config: &Config) -> Result<Call<Prepare>, Error> {

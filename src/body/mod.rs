@@ -1199,6 +1199,49 @@ mod test {
     }
 
     #[test]
+    fn mixed_case_chunked_transfer() {
+        init_test_log();
+        set_handler(
+            "/mixed",
+            200,
+            &[("transfer-encoding", "ChUnKeD")],
+            b"2\r\nok\r\n0\r\n\r\n",
+        );
+        let mut res = crate::get("https://my.test/mixed").call().unwrap();
+        assert_eq!(res.body_mut().read_to_string().unwrap(), "ok");
+    }
+
+    #[test]
+    fn unsupported_transfer_coding() {
+        init_test_log();
+        let te = "transfer-encoding";
+        for (path, headers) in [
+            ("/gzip", &[(te, "gzip")][..]),
+            ("/first", &[(te, "gzip, chunked")]),
+            ("/last", &[(te, "chunked, gzip")]),
+            ("/split", &[(te, "chunked"), (te, "gzip")]),
+            ("/redirect", &[(te, "gzip"), ("location", "/next")]),
+            ("/zero", &[(te, "gzip"), ("content-length", "0")]),
+            ("/twice", &[(te, "chunked, chunked")]),
+        ] {
+            let status = if path == "/redirect" { 302 } else { 200 };
+            set_handler(path, status, headers, b"");
+            let result = crate::get(format!("https://my.test{path}")).call();
+            assert!(matches!(result, Err(Error::Protocol(_))), "{path}");
+        }
+    }
+
+    #[test]
+    fn transfer_coding_without_a_body() {
+        init_test_log();
+        let headers = &[("transfer-encoding", "gzip")];
+        set_handler("/head", 200, headers, b"");
+        set_handler("/cached", 304, headers, b"");
+        crate::head("https://my.test/head").call().unwrap();
+        crate::get("https://my.test/cached").call().unwrap();
+    }
+
+    #[test]
     #[cfg(feature = "json")]
     fn read_json_buffered() {
         use serde_json::Value;
