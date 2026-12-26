@@ -673,6 +673,7 @@ impl ResponseInfo {
     pub fn new(headers: &http::HeaderMap, body_mode: BodyMode) -> Self {
         let content_encoding = headers
             .get(header::CONTENT_ENCODING)
+            .filter(|_| body_mode != BodyMode::NoBody)
             .and_then(|v| v.to_str().ok())
             .map(ContentEncoding::from)
             .unwrap_or(ContentEncoding::None);
@@ -1122,6 +1123,23 @@ mod test {
         let mut res = crate::get("https://my.test/get").call().unwrap();
         let s = res.body_mut().read_to_string().unwrap();
         assert_eq!(s, "caf\u{e9}");
+    }
+
+    #[test]
+    #[cfg(feature = "gzip")]
+    fn no_body_preserves_content_headers() {
+        init_test_log();
+        let headers = &[("content-encoding", "gzip"), ("content-length", "42")];
+        set_handler("/head_gzip", 200, headers, b"");
+        set_handler("/cached_gzip", 304, headers, b"");
+
+        let head = crate::head("https://my.test/head_gzip").call().unwrap();
+        let cached = crate::get("https://my.test/cached_gzip").call().unwrap();
+        for mut res in [head, cached] {
+            assert_eq!(res.headers()["content-encoding"], "gzip");
+            assert_eq!(res.headers()["content-length"], "42");
+            assert_eq!(res.body_mut().read_to_string().unwrap(), "");
+        }
     }
 
     #[test]
