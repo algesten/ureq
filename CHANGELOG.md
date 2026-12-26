@@ -1,5 +1,7 @@
 # Unreleased
 
+# 3.6.1
+
   * Avoid duplicate ports in proxy CONNECT requests with local target resolution #1267
   * Preserve Content-Encoding and Content-Length on HEAD and 304 responses #1269
   * Count file uploads from the current position and send pipes chunked #1261
