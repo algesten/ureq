@@ -12,11 +12,12 @@ const MAX_OUTPUT: usize = 4096;
 /// some output. These give none:
 ///
 /// * A byte order mark. At most 3 bytes (UTF-8).
-/// * A character missing its last byte. At most 3 bytes, since the longest is 4.
+/// * The start of a character, when its last byte comes in the next read. At most 3
+///   bytes, since the longest character is 4.
 /// * An ISO-2022-JP escape sequence. 3 bytes, and followed by at most 2 more: half a
 ///   character, or the start of another escape sequence.
 ///
-/// The longest is a byte order mark and an incomplete character, 3 + 3 = 6 bytes.
+/// The longest is a byte order mark and the start of a character, 3 + 3 = 6 bytes.
 /// With one more byte there is always output.
 const MIN_INPUT: usize = 7;
 
@@ -334,13 +335,13 @@ mod test {
     }
 
     #[test]
-    fn utf_16le_bom_and_surrogate_pair_missing_last_byte() {
+    fn utf_16le_bom_and_surrogate_pair_last_byte_in_next_read() {
         let parts = [&b""[..], b"\xff\xfe\x3d\xd8\x00", b"\xde"];
         assert_eq!(read_parts("utf-16le", parts), "😀");
     }
 
     #[test]
-    fn utf_16be_bom_and_surrogate_pair_missing_last_byte() {
+    fn utf_16be_bom_and_surrogate_pair_last_byte_in_next_read() {
         let parts = [&b""[..], b"\xfe\xff\xd8\x3d\xde", b"\x00"];
         assert_eq!(read_parts("utf-16be", parts), "😀");
     }
@@ -353,7 +354,7 @@ mod test {
     }
 
     #[test]
-    fn utf_8_bom_and_character_missing_last_byte() {
+    fn utf_8_bom_and_character_last_byte_in_next_read() {
         // The longest input without output, 6 bytes.
         let parts = [&b""[..], b"\xef\xbb\xbf\xf0\x9f\x98", b"\x80"];
         assert_eq!(read_parts("shift_jis", parts), "😀");
