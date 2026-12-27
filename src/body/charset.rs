@@ -296,18 +296,6 @@ mod test {
         assert_eq!(output, input);
     }
 
-    // Each part is a separate read. The second part decodes to no output, which must
-    // not be mistaken for the end of the body.
-    fn read_parts(charset: &str, parts: [&'static [u8]; 3]) -> String {
-        let [a, b, c] = parts;
-        crate::Body::builder()
-            .mime_type("text/plain")
-            .charset(charset)
-            .reader(a.chain(b).chain(c))
-            .read_to_string()
-            .unwrap()
-    }
-
     #[test]
     fn iso_2022_jp_escape_and_half_character() {
         // ESC $ B switches to two byte characters, ESC ( B back to ASCII.
@@ -358,5 +346,17 @@ mod test {
         // The longest input without output, 6 bytes.
         let parts = [&b""[..], b"\xef\xbb\xbf\xf0\x9f\x98", b"\x80"];
         assert_eq!(read_parts("shift_jis", parts), "😀");
+    }
+
+    // Each part is a separate read. The second part decodes to no output, which must
+    // not be mistaken for the end of the body.
+    fn read_parts(charset: &str, parts: [&'static [u8]; 3]) -> String {
+        let [a, b, c] = parts;
+        crate::Body::builder()
+            .mime_type("text/plain")
+            .charset(charset)
+            .reader(a.chain(b).chain(c))
+            .read_to_string()
+            .unwrap()
     }
 }
