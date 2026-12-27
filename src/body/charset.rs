@@ -6,6 +6,20 @@ use crate::util::ConsumeBuf;
 
 const MAX_OUTPUT: usize = 4096;
 
+/// Least input to decode at a time, unless the body has ended.
+///
+/// `read()` must not return 0 before the end of the body, so what we decode has to give
+/// some output. These give none:
+///
+/// * A byte order mark. At most 3 bytes (UTF-8).
+/// * A character missing its last byte. At most 3 bytes, since the longest is 4.
+/// * An ISO-2022-JP escape sequence. 3 bytes, and followed by at most 2 more: half a
+///   character, or the start of another escape sequence.
+///
+/// The longest is a byte order mark and an incomplete character, 3 + 3 = 6 bytes.
+/// With one more byte there is always output.
+const MIN_INPUT: usize = 7;
+
 /// Charset transcoder
 pub(crate) struct CharCodec<R> {
     reader: R,
@@ -42,8 +56,8 @@ impl<R: io::Read> io::Read for CharCodec<R> {
             return Ok(0);
         }
 
-        // Ensure we have at least 4 bytes of input to decode, or we've reached EOF
-        while self.input_buf.unconsumed().len() < 4 && !self.reached_end {
+        // Ensure we have enough bytes of input to decode, or we've reached EOF
+        while self.input_buf.unconsumed().len() < MIN_INPUT && !self.reached_end {
             let free = self.input_buf.free_mut();
             let n = self.reader.read(free)?;
             if n == 0 {
@@ -279,5 +293,69 @@ mod test {
 
         let output = String::from_utf8(result).unwrap();
         assert_eq!(output, input);
+    }
+
+    // Each part is a separate read. The second part decodes to no output, which must
+    // not be mistaken for the end of the body.
+    fn read_parts(charset: &str, parts: [&'static [u8]; 3]) -> String {
+        let [a, b, c] = parts;
+        crate::Body::builder()
+            .mime_type("text/plain")
+            .charset(charset)
+            .reader(a.chain(b).chain(c))
+            .read_to_string()
+            .unwrap()
+    }
+
+    #[test]
+    fn iso_2022_jp_escape_and_half_character() {
+        // ESC $ B switches to two byte characters, ESC ( B back to ASCII.
+        let parts = [&b""[..], b"\x1b$B\x46", b"\x7c\x1b(B"];
+        assert_eq!(read_parts("iso-2022-jp", parts), "日");
+    }
+
+    #[test]
+    fn iso_2022_jp_escape_and_half_character_after_text() {
+        let parts = [&b"hello from japan "[..], b"\x1b$B\x46", b"\x7c\x1b(B"];
+        assert_eq!(read_parts("iso-2022-jp", parts), "hello from japan 日");
+    }
+
+    #[test]
+    fn iso_2022_jp_escape_and_incomplete_escape() {
+        // Two escape sequences in a row is an error, hence the replacement character.
+        let parts = [&b""[..], b"\x1b$B\x1b(", b"BA"];
+        assert_eq!(read_parts("iso-2022-jp", parts), "\u{fffd}A");
+    }
+
+    #[test]
+    fn utf_16le_bom_and_half_surrogate_pair() {
+        let parts = [&b""[..], b"\xff\xfe\x3d\xd8", b"\x00\xde"];
+        assert_eq!(read_parts("utf-16le", parts), "😀");
+    }
+
+    #[test]
+    fn utf_16le_bom_and_surrogate_pair_missing_last_byte() {
+        let parts = [&b""[..], b"\xff\xfe\x3d\xd8\x00", b"\xde"];
+        assert_eq!(read_parts("utf-16le", parts), "😀");
+    }
+
+    #[test]
+    fn utf_16be_bom_and_surrogate_pair_missing_last_byte() {
+        let parts = [&b""[..], b"\xfe\xff\xd8\x3d\xde", b"\x00"];
+        assert_eq!(read_parts("utf-16be", parts), "😀");
+    }
+
+    #[test]
+    fn utf_8_bom_and_first_byte_of_character() {
+        // A byte order mark overrides the declared charset.
+        let parts = [&b""[..], b"\xef\xbb\xbf\xe6", b"\x97\xa5"];
+        assert_eq!(read_parts("shift_jis", parts), "日");
+    }
+
+    #[test]
+    fn utf_8_bom_and_character_missing_last_byte() {
+        // The longest input without output, 6 bytes.
+        let parts = [&b""[..], b"\xef\xbb\xbf\xf0\x9f\x98", b"\x80"];
+        assert_eq!(read_parts("shift_jis", parts), "😀");
     }
 }
