@@ -1,5 +1,7 @@
 # Unreleased
 
+  * Read text bodies in chunks larger than 8 bytes #1270
+
 # 3.6.1
 
   * Avoid duplicate ports in proxy CONNECT requests with local target resolution #1267
