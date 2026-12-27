@@ -1,6 +1,7 @@
 # Unreleased
 
   * Read text bodies in chunks larger than 8 bytes #1270
+  * Fix text bodies ending early when input decodes to nothing #1272
 
 # 3.6.1
 
