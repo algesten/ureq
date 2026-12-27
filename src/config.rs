@@ -1,6 +1,7 @@
 //! Agent configuration
 
 use std::fmt;
+use std::iter;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -1152,6 +1153,37 @@ pub enum IpFamily {
 }
 
 impl IpFamily {
+    /// Like [`keep_wanted`](Self::keep_wanted), but alternates between IPv6 and IPv4.
+    ///
+    /// Starts with the family of the first wanted address. The order within each family
+    /// is preserved.
+    ///
+    /// Addresses are tried in order, with less time for each. Without this, a host with
+    /// several IPv6 addresses on a network without IPv6 uses up most of the connect timeout
+    /// before the first IPv4 address is tried (#1266). See also RFC 8305, section 4.
+    pub(crate) fn alternate_wanted<'a>(
+        &'a self,
+        addrs: &'a [SocketAddr],
+    ) -> impl Iterator<Item = SocketAddr> + 'a {
+        let is_ipv6 = |addr: &SocketAddr| IpFamily::Ipv6Only.is_wanted(addr);
+        let wanted = || self.keep_wanted(addrs.iter().copied());
+        let first_is_ipv6 = wanted().next().is_some_and(|a| is_ipv6(&a));
+
+        // Two passes over the same slice, to not allocate.
+        let mut first = wanted().filter(move |a| is_ipv6(a) == first_is_ipv6);
+        let mut second = wanted().filter(move |a| is_ipv6(a) != first_is_ipv6);
+
+        let mut use_first = false;
+        iter::from_fn(move || {
+            use_first = !use_first;
+            if use_first {
+                first.next().or_else(|| second.next())
+            } else {
+                second.next().or_else(|| first.next())
+            }
+        })
+    }
+
     /// Filter the socket addresses to the family of IP.
     pub fn keep_wanted<'a>(
         &'a self,
@@ -1249,5 +1281,45 @@ mod test {
         assert_eq!(keep(IpFamily::Ipv4Only), [addrs[0]]);
         // The IPv4-mapped address is reached over IPv4, so it is not wanted.
         assert_eq!(keep(IpFamily::Ipv6Only), [addrs[1]]);
+    }
+
+    #[test]
+    fn ip_family_alternate_wanted() {
+        for (resolved, expected) in [
+            // IPv6 first
+            (
+                &["[::1]:1", "[::2]:1", "[::3]:1", "1.0.0.1:1", "1.0.0.2:1"][..],
+                &["[::1]:1", "1.0.0.1:1", "[::2]:1", "1.0.0.2:1", "[::3]:1"][..],
+            ),
+            // IPv4 first
+            (
+                &["1.0.0.1:1", "1.0.0.2:1", "1.0.0.3:1", "[::1]:1"],
+                &["1.0.0.1:1", "[::1]:1", "1.0.0.2:1", "1.0.0.3:1"],
+            ),
+            // A single family
+            (&["[::2]:1", "[::1]:1"], &["[::2]:1", "[::1]:1"]),
+            // An IPv4-mapped address is reached over IPv4
+            (
+                &["[::ffff:1.0.0.1]:1", "1.0.0.2:1", "[::1]:1"],
+                &["[::ffff:1.0.0.1]:1", "[::1]:1", "1.0.0.2:1"],
+            ),
+            (&[], &[]),
+        ] {
+            let addrs: Vec<SocketAddr> = resolved.iter().map(|a| a.parse().unwrap()).collect();
+            let alternated: Vec<_> = IpFamily::Any
+                .alternate_wanted(&addrs)
+                .map(|a| a.to_string())
+                .collect();
+
+            assert_eq!(alternated, expected);
+
+            // Unwanted addresses are left out
+            for family in [IpFamily::Ipv4Only, IpFamily::Ipv6Only] {
+                let kept = family.keep_wanted(addrs.iter().copied());
+                assert!(family.alternate_wanted(&addrs).eq(kept));
+            }
+
+            assert_no_alloc(|| IpFamily::Any.alternate_wanted(&addrs).count());
+        }
     }
 }

@@ -63,6 +63,9 @@ pub type ResolvedSocketAddrs = ArrayVec<SocketAddr, MAX_ADDRS>;
 /// Uses std::net [`ToSocketAddrs`](https://doc.rust-lang.org/std/net/trait.ToSocketAddrs.html) to
 /// do the lookup. Can optionally spawn a thread to abort lookup if the relevant timeout is set.
 ///
+/// The addresses alternate between IPv6 and IPv4, starting with the family of the first address
+/// from the lookup.
+///
 /// The lookup itself cannot be cancelled. When the timeout expires the thread is left to
 /// finish in the background, which it does when the system resolver gives up.
 #[derive(Default)]
@@ -125,7 +128,7 @@ impl Resolver for DefaultResolver {
         };
 
         let ip_family = config.ip_family();
-        let wanted = ip_family.keep_wanted(iter);
+        let wanted = ip_family.alternate_wanted(iter.as_slice());
 
         let mut result = self.empty();
         for addr in wanted.take(MAX_ADDRS) {
