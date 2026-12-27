@@ -20,7 +20,7 @@ use http::Uri;
 use http::uri::{Authority, Scheme};
 
 use crate::Error;
-use crate::config::{Config, IpFamily};
+use crate::config::Config;
 use crate::http;
 use crate::transport::NextTimeout;
 use crate::util::{SchemeExt, UriExt};
@@ -128,11 +128,10 @@ impl Resolver for DefaultResolver {
         };
 
         let ip_family = config.ip_family();
-        let wanted: Vec<_> = ip_family.keep_wanted(iter).collect();
+        let wanted = ip_family.alternate_wanted(iter.as_slice());
 
         let mut result = self.empty();
-        // Alternate before the limit, so that one family can't push out the other.
-        for addr in IpFamily::alternate(&wanted).take(MAX_ADDRS) {
+        for addr in wanted.take(MAX_ADDRS) {
             result.push(addr);
         }
 

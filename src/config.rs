@@ -1153,26 +1153,25 @@ pub enum IpFamily {
 }
 
 impl IpFamily {
-    /// Filter the socket addresses to the family of IP.
-    pub fn keep_wanted<'a>(
-        &'a self,
-        iter: impl Iterator<Item = SocketAddr> + 'a,
-    ) -> impl Iterator<Item = SocketAddr> + 'a {
-        iter.filter(move |a| self.is_wanted(a))
-    }
-
-    /// Alternate between IPv6 and IPv4 addresses, starting with the family of the first
-    /// address. The order within each family is preserved.
+    /// Like [`keep_wanted`](Self::keep_wanted), but alternates between IPv6 and IPv4.
+    ///
+    /// Starts with the family of the first wanted address. The order within each family
+    /// is preserved.
     ///
     /// Addresses are tried in order, with less time for each. Without this, a host with
     /// several IPv6 addresses on a network without IPv6 uses up most of the connect timeout
     /// before the first IPv4 address is tried (#1266). See also RFC 8305, section 4.
-    pub(crate) fn alternate(addrs: &[SocketAddr]) -> impl Iterator<Item = SocketAddr> + '_ {
+    pub(crate) fn alternate_wanted<'a>(
+        &'a self,
+        addrs: &'a [SocketAddr],
+    ) -> impl Iterator<Item = SocketAddr> + 'a {
         let is_ipv6 = |addr: &SocketAddr| IpFamily::Ipv6Only.is_wanted(addr);
-        let first_is_ipv6 = addrs.first().is_some_and(is_ipv6);
+        let wanted = || self.keep_wanted(addrs.iter().copied());
+        let first_is_ipv6 = wanted().next().is_some_and(|a| is_ipv6(&a));
 
-        let mut first = addrs.iter().filter(move |a| is_ipv6(a) == first_is_ipv6);
-        let mut second = addrs.iter().filter(move |a| is_ipv6(a) != first_is_ipv6);
+        // Two passes over the same slice, to not allocate.
+        let mut first = wanted().filter(move |a| is_ipv6(a) == first_is_ipv6);
+        let mut second = wanted().filter(move |a| is_ipv6(a) != first_is_ipv6);
 
         let mut use_first = false;
         iter::from_fn(move || {
@@ -1183,7 +1182,14 @@ impl IpFamily {
                 second.next().or_else(|| first.next())
             }
         })
-        .copied()
+    }
+
+    /// Filter the socket addresses to the family of IP.
+    pub fn keep_wanted<'a>(
+        &'a self,
+        iter: impl Iterator<Item = SocketAddr> + 'a,
+    ) -> impl Iterator<Item = SocketAddr> + 'a {
+        iter.filter(move |a| self.is_wanted(a))
     }
 
     fn is_wanted(&self, addr: &SocketAddr) -> bool {
@@ -1278,7 +1284,7 @@ mod test {
     }
 
     #[test]
-    fn ip_family_alternate() {
+    fn ip_family_alternate_wanted() {
         for (resolved, expected) in [
             // IPv6 first
             (
@@ -1300,9 +1306,20 @@ mod test {
             (&[], &[]),
         ] {
             let addrs: Vec<SocketAddr> = resolved.iter().map(|a| a.parse().unwrap()).collect();
-            let alternated: Vec<_> = IpFamily::alternate(&addrs).map(|a| a.to_string()).collect();
+            let alternated: Vec<_> = IpFamily::Any
+                .alternate_wanted(&addrs)
+                .map(|a| a.to_string())
+                .collect();
 
             assert_eq!(alternated, expected);
+
+            // Unwanted addresses are left out
+            for family in [IpFamily::Ipv4Only, IpFamily::Ipv6Only] {
+                let kept = family.keep_wanted(addrs.iter().copied());
+                assert!(family.alternate_wanted(&addrs).eq(kept));
+            }
+
+            assert_no_alloc(|| IpFamily::Any.alternate_wanted(&addrs).count());
         }
     }
 }
