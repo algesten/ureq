@@ -425,6 +425,9 @@ then `HTTP_PROXY` (with lowercase variants).
 `NO_PROXY` specifies hosts that bypass the proxy, supporting exact hosts, wildcard
 suffixes (`*.example.com`), dot suffixes (`.example.com`), and match-all (`*`).
 
+Under CGI, detected by `REQUEST_METHOD` being set, these variables are ignored since a
+client can set `HTTP_PROXY` by sending a `Proxy` header.
+
 ### Example using HTTP
 
 ```rust
