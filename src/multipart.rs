@@ -1,6 +1,6 @@
 //! Multipart support.
 //!
-//! //! **NOTE multipart does not (yet) [follow semver][super].**
+//! **NOTE multipart does not (yet) [follow semver][super].**
 //!
 //! The multipart API is currently provided under unversioned, because we would like feedback on
 //! how well it works before stabilizing it. One decision we are uncertain about is that it
@@ -130,7 +130,7 @@ impl<'a> Default for Form<'a> {
 }
 
 impl<'a> Form<'a> {
-    /// Creates a new async Form without any content.
+    /// Creates a new Form without any content.
     pub fn new() -> Self {
         // Generate a random boundary using getrandom
         // NB. We use getrandom instead of fastrand since fastrand is
@@ -175,7 +175,7 @@ impl<'a> Form<'a> {
     /// * `path` is the path to the file to upload.
     ///
     /// The file name will be extracted from the path, i.e. `path/to/file.txt` will be `file.txt`.
-    /// The mime type will be guessed fromt he file extension using the [`mime_guess`][mime_guess] crate.
+    /// The mime type will be guessed from the file extension using the [`mime_guess`][mime_guess] crate.
     ///
     /// If you need finer control over the file name and/or mime type, use
     /// the [`part`][Self::part] method instead.
