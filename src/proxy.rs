@@ -241,28 +241,20 @@ impl Proxy {
     /// * `HTTPS_PROXY`
     /// * `HTTP_PROXY`
     ///
+    /// Each name is also attempted in lowercase. `HTTP_PROXY` is ignored when
+    /// `REQUEST_METHOD` is set, because a CGI server fills it from the `Proxy` header of
+    /// the incoming request. `http_proxy` is still read (except on Windows, where the
+    /// names of environment variables are case-insensitive).
+    ///
     /// Additionally, the `NO_PROXY` environment variable is automatically read to determine
     /// which hosts should bypass the proxy. This supports various pattern types including
     /// exact hostnames, wildcard suffixes, and dot suffixes.
     ///
     /// Returns `None` if no environment variable is set or the URI is invalid.
     pub fn try_from_env() -> Option<Self> {
-        const TRY_ENV: &[&str] = &[
-            "ALL_PROXY",
-            "all_proxy",
-            "HTTPS_PROXY",
-            "https_proxy",
-            "HTTP_PROXY",
-            "http_proxy",
-        ];
-
         let no_proxy = NoProxy::try_from_env();
-        for attempt in TRY_ENV {
-            if let Ok(env) = std::env::var(attempt) {
-                if let Ok(proxy) = Self::new_with_flag(&env, no_proxy.clone(), true, None, false) {
-                    return Some(proxy);
-                }
-            }
+        if let Some(proxy) = Self::from_vars(|name| std::env::var(name).ok(), no_proxy.clone()) {
+            return Some(proxy);
         }
 
         #[cfg(all(windows, feature = "win-system-proxy"))]
@@ -291,6 +283,34 @@ impl Proxy {
                 })
         }
         #[cfg(not(all(windows, feature = "win-system-proxy")))]
+        None
+    }
+
+    fn from_vars(var: impl Fn(&str) -> Option<String>, no_proxy: Option<NoProxy>) -> Option<Self> {
+        const TRY_ENV: &[&str] = &[
+            "ALL_PROXY",
+            "all_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+        ];
+
+        // httpoxy: under CGI, `HTTP_PROXY` is the `Proxy` request header.
+        let cgi = var("REQUEST_METHOD").is_some();
+
+        for attempt in TRY_ENV {
+            let is_header = *attempt == "HTTP_PROXY" || cfg!(windows) && *attempt == "http_proxy";
+            if cgi && is_header {
+                continue;
+            }
+            if let Some(env) = var(attempt) {
+                if let Ok(proxy) = Self::new_with_flag(&env, no_proxy.clone(), true, None, false) {
+                    return Some(proxy);
+                }
+            }
+        }
+
         None
     }
 
@@ -784,6 +804,34 @@ mod tests {
     use std::str::FromStr;
 
     use super::*;
+
+    #[test]
+    fn http_proxy_is_ignored_under_cgi() {
+        let host = |vars: &[(&str, &str)]| {
+            let var = |name: &str| {
+                let found = vars.iter().find(|(k, _)| *k == name);
+                found.map(|(_, v)| v.to_string())
+            };
+            Proxy::from_vars(var, None).map(|p| p.host().to_string())
+        };
+        let cgi = ("REQUEST_METHOD", "GET");
+
+        assert_eq!(host(&[cgi, ("HTTP_PROXY", "http://evil:1")]), None);
+        assert_eq!(
+            host(&[("HTTP_PROXY", "http://proxy:1")]).as_deref(),
+            Some("proxy")
+        );
+        for name in ["ALL_PROXY", "all_proxy", "HTTPS_PROXY", "https_proxy"] {
+            let found = host(&[cgi, (name, "http://proxy:1")]);
+            assert_eq!(found.as_deref(), Some("proxy"), "{}", name);
+        }
+        let lower = host(&[
+            cgi,
+            ("HTTP_PROXY", "http://evil:1"),
+            ("http_proxy", "http://proxy:1"),
+        ]);
+        assert_eq!(lower.as_deref(), (!cfg!(windows)).then_some("proxy"));
+    }
 
     #[test]
     fn force_tunnel_defaults_to_false() {

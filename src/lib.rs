@@ -434,7 +434,8 @@
 //!
 //! ureq automatically reads proxy configuration from environment variables when creating
 //! a default [`Agent`]. Proxy variables are checked in order: `ALL_PROXY`, `HTTPS_PROXY`,
-//! then `HTTP_PROXY` (with lowercase variants).
+//! then `HTTP_PROXY` (with lowercase variants). `HTTP_PROXY` is ignored
+//! when `REQUEST_METHOD` is set (CGI).
 //!
 //! `NO_PROXY` specifies hosts that bypass the proxy, supporting exact hosts, wildcard
 //! suffixes (`*.example.com`), dot suffixes (`.example.com`), and match-all (`*`).
