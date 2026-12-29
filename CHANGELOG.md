@@ -4,6 +4,7 @@
   * Fix text bodies ending early when input decodes to nothing #1272
   * Alternate between IPv6 and IPv4 addresses when connecting #1271
   * Bound charset decoder buffering when reading in small chunks #1273
+  * Ignore `HTTP_PROXY` under CGI (when `REQUEST_METHOD` is set) #1275
 
 # 3.6.1
 
