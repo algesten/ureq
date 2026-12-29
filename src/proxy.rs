@@ -245,6 +245,9 @@ impl Proxy {
     /// which hosts should bypass the proxy. This supports various pattern types including
     /// exact hostnames, wildcard suffixes, and dot suffixes.
     ///
+    /// Under CGI, detected by `REQUEST_METHOD` being set, the environment is ignored since
+    /// a client can set `HTTP_PROXY` by sending a `Proxy` header.
+    ///
     /// Returns `None` if no environment variable is set or the URI is invalid.
     pub fn try_from_env() -> Option<Self> {
         const TRY_ENV: &[&str] = &[
@@ -255,6 +258,11 @@ impl Proxy {
             "HTTP_PROXY",
             "http_proxy",
         ];
+
+        // Under CGI, a `Proxy` request header becomes HTTP_PROXY.
+        if std::env::var_os("REQUEST_METHOD").is_some() {
+            return None;
+        }
 
         let no_proxy = NoProxy::try_from_env();
         for attempt in TRY_ENV {
