@@ -859,7 +859,7 @@ impl BodyHandler {
     fn ended(&mut self) -> Result<(), Error> {
         self.timings.record_time(Timeout::RecvBody);
 
-        let call = self.call.take().expect("ended() called with body");
+        let mut call = self.call.take().expect("ended() called with body");
 
         // In some cases, when reading chunked, the server send 0\r\n to indicate
         // the end of the body, and then abruptly does a FIN. In these cases we have
@@ -873,24 +873,29 @@ impl BodyHandler {
                 // This case means we got 0\r\n, but can_proceed() is false because
                 // it only goes true on fully received chunked bodies.
                 debug!("Server ended connection after sending chunked 0\\r\\n");
+                // Add the missing end, because the call must proceed to follow a redirect.
+                call.read(b"\r\n", &mut [])?;
                 force_close = true;
             } else {
                 return Err(Error::disconnected("ended call cannot proceed"));
             }
         }
 
-        let must_close_connection = force_close
-            || match call.proceed().unwrap() {
-                RecvBodyResult::Redirect(call) => {
-                    let c = call.must_close_connection();
-                    self.redirect = Some(Box::new(call));
-                    c
-                }
-                RecvBodyResult::Cleanup(v) => v.must_close_connection(),
-            };
+        let must_close_connection = match call.proceed().unwrap() {
+            RecvBodyResult::Redirect(call) => {
+                let c = call.must_close_connection();
+                self.redirect = Some(Box::new(call));
+                c
+            }
+            RecvBodyResult::Cleanup(v) => v.must_close_connection(),
+        };
 
         let connection = self.connection.take().expect("ended() called with body");
-        cleanup(connection, must_close_connection, self.timings.now());
+        cleanup(
+            connection,
+            force_close || must_close_connection,
+            self.timings.now(),
+        );
 
         Ok(())
     }

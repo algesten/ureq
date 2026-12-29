@@ -5,6 +5,7 @@
   * Alternate between IPv6 and IPv4 addresses when connecting #1271
   * Bound charset decoder buffering when reading in small chunks #1273
   * Ignore proxy environment variables under CGI #1276
+  * Avoid a panic when a chunked redirect body ends without the final CRLF
 
 # 3.6.1
 

@@ -1640,6 +1640,29 @@ pub(crate) mod test {
         assert_eq!(body, "OK");
     }
 
+    #[test]
+    #[cfg(feature = "_test")]
+    fn chunk_abort_in_redirect() {
+        init_test_log();
+        crate::unversioned::transport::set_handler_raw("/redirect-chunk-abort", |w| {
+            write!(
+                w,
+                "HTTP/1.1 302 Found\r\n\
+                Location: /get\r\n\
+                Transfer-Encoding: chunked\r\n\
+                \r\n\
+                2\r\n\
+                OK\r\n\
+                0\r\n<hangup>"
+            )
+        });
+        let res = get("http://my-fine-server/redirect-chunk-abort")
+            .call()
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        assert_eq!(res.get_uri().path(), "/get");
+    }
+
     // This doesn't need to run, just compile.
     fn _ensure_send_sync() {
         fn is_send(_t: impl Send) {}
