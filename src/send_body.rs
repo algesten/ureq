@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{self, Read, Stdin};
+use std::io::{self, Read, Seek, Stdin};
 use std::net::TcpStream;
 
 use crate::body::{Body, BodyReader};
@@ -41,10 +41,10 @@ impl<'a> SendBody<'a> {
 
     #[cfg(feature = "multipart")]
     pub(crate) fn from_file(file: File) -> SendBody<'static> {
-        let size = lazy_file_size(&file);
+        let size = lazy_file_size(&file).transpose();
         SendBody {
             inner: BodyInner::OwnedReader(Box::new(file)),
-            size: Some(size),
+            size,
             ended: false,
             content_type: None,
         }
@@ -340,10 +340,10 @@ impl AsSendBody for &Vec<u8> {
 impl Private for &File {}
 impl AsSendBody for &File {
     fn as_body(&mut self) -> SendBody {
-        let size = lazy_file_size(self);
+        let size = lazy_file_size(self).transpose();
         SendBody {
             inner: BodyInner::Reader(self),
-            size: Some(size),
+            size,
             ended: false,
             content_type: None,
         }
@@ -353,21 +353,37 @@ impl AsSendBody for &File {
 impl Private for File {}
 impl AsSendBody for File {
     fn as_body(&mut self) -> SendBody {
-        let size = lazy_file_size(self);
+        let size = lazy_file_size(self).transpose();
         SendBody {
             inner: BodyInner::Reader(self),
-            size: Some(size),
+            size,
             ended: false,
             content_type: None,
         }
     }
 }
 
-fn lazy_file_size(file: &File) -> Result<u64, Error> {
-    match file.metadata() {
-        Ok(v) => Ok(v.len()),
-        Err(e) => Err(e.into()),
+/// Number of bytes reading `file` from its current position will produce.
+///
+/// The full metadata length overstates the body once the file has been
+/// seeked or partially read, which makes the declared `Content-Length`
+/// larger than the bytes actually sent. Non-regular files (pipes, devices)
+/// report a metadata length of 0 regardless of their contents, and files
+/// that cannot be seeked have no knowable position; both get an unknown
+/// size and are sent chunked instead.
+fn lazy_file_size(file: &File) -> Result<Option<u64>, Error> {
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Ok(None);
     }
+    let mut file = file;
+    let Ok(position) = file.stream_position() else {
+        return Ok(None);
+    };
+
+    let file_len = metadata.len();
+    let remaining = file_len.saturating_sub(position);
+    Ok(Some(remaining))
 }
 
 impl Private for &TcpStream {}
@@ -442,5 +458,58 @@ impl Private for () {}
 impl AsSendBody for () {
     fn as_body(&mut self) -> SendBody {
         (None, BodyInner::None).into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{SeekFrom, Write};
+
+    #[test]
+    fn file_body_size_counts_from_current_position() {
+        let (path, mut file) = temp_file("seeked", b"0123456789");
+
+        // Fresh file: the whole length.
+        let mut file_ref = &file;
+        let mut body = file_ref.as_body();
+        assert!(matches!(
+            body.body_mode(),
+            Ok(BodyMode::LengthDelimited(10))
+        ));
+
+        // Seeked or partially read file: only the remaining bytes, so the
+        // declared Content-Length matches what will actually be sent.
+        file.seek(SeekFrom::Start(4)).unwrap();
+        let mut file_ref = &file;
+        let mut body = file_ref.as_body();
+        assert!(matches!(body.body_mode(), Ok(BodyMode::LengthDelimited(6))));
+
+        file.seek(SeekFrom::End(0)).unwrap();
+        let mut body = file.as_body();
+        assert!(matches!(body.body_mode(), Ok(BodyMode::LengthDelimited(0))));
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    fn temp_file(name: &str, contents: &[u8]) -> (std::path::PathBuf, File) {
+        let path =
+            std::env::temp_dir().join(format!("ureq-send-body-{}-{name}", std::process::id()));
+        let mut file = File::create(&path).unwrap();
+        file.write_all(contents).unwrap();
+        drop(file);
+        let file = File::open(&path).unwrap();
+        (path, file)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_regular_file_body_size_is_unknown() {
+        // /dev/null reports a metadata length of 0; declaring that as the
+        // Content-Length would truncate whatever such a file produces.
+        let file = File::open("/dev/null").unwrap();
+        let mut file_ref = &file;
+        let mut body = file_ref.as_body();
+        assert!(matches!(body.body_mode(), Ok(BodyMode::Chunked)));
     }
 }

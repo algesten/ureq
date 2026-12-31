@@ -6,6 +6,7 @@ use crate::util::ConsumeBuf;
 
 const REPLACEMENT_CHAR: u8 = b'?';
 const MIN_BUF: usize = 8;
+const MAX_BUF: usize = 64 * 1024;
 
 pub struct LossyUtf8Reader<R> {
     reader: R,
@@ -70,11 +71,7 @@ impl<R: io::Read> io::Read for LossyUtf8Reader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         // Match the input buffer size
         if !self.ended {
-            let total_len = self.input.unconsumed().len() + self.input.free_mut().len();
-            let wanted_len = buf.len().max(MIN_BUF);
-            if wanted_len < total_len {
-                self.input.add_space(total_len - wanted_len);
-            }
+            self.input.resize(buf.len().clamp(MIN_BUF, MAX_BUF));
         }
 
         // Fill up to a point where we definitely will make progress.
@@ -185,6 +182,18 @@ mod test {
         assert_eq!(&buf[..1], &[130]);
 
         assert_eq!(r.read(&mut buf).unwrap(), 0);
+    }
+
+    #[test]
+    fn fills_large_buffers() {
+        let input = "a".repeat(100_000);
+        let mut r = LossyUtf8Reader::new(input.as_bytes());
+
+        let mut buf = vec![0; 10_000];
+        assert_eq!(r.read(&mut buf).unwrap(), buf.len());
+
+        let mut buf = vec![0; 100_000];
+        assert_eq!(r.read(&mut buf).unwrap(), MAX_BUF);
     }
 
     struct TestReader<'a>(&'a mut [&'a [u8]]);

@@ -40,7 +40,9 @@ const JSON_BUFFER_DIVISOR: u64 = 3;
 /// # Default size limit
 ///
 /// Methods like `read_to_string()`, `read_to_vec()`, and `read_json()` have a **default 10MB limit**
-/// to prevent memory exhaustion. To download larger files, use `with_config().limit(new_size)`:
+/// to prevent memory exhaustion. The limit bounds decoded output and, for gzip and Brotli,
+/// compressed input.
+/// To download larger files, use `with_config().limit(new_size)`:
 ///
 /// ```
 /// // Download a 20MB file
@@ -495,8 +497,13 @@ impl<'a> BodyWithConfig<'a> {
 
     /// Limit the response body.
     ///
-    /// Controls how many bytes we should read before throwing an error. This is used
-    /// to ensure RAM isn't exhausted by a server sending a very large response body.
+    /// Limits the bytes returned to the caller after all decoding. This helps prevent
+    /// memory exhaustion from very large response bodies. For gzip and Brotli the same
+    /// limit independently bounds the compressed input.
+    ///
+    /// A body exactly equal to the limit is allowed. Reading beyond it returns
+    /// [`Error::BodyExceedsLimit`]. Detecting this requires reading one additional byte
+    /// from the decoded body, which is not returned to the caller.
     ///
     /// Unlike the convenience read methods on [`Body`], which default to 10MB,
     /// `BodyWithConfig` starts with a limit of `u64::MAX` (unlimited). Call
@@ -520,7 +527,8 @@ impl<'a> BodyWithConfig<'a> {
 
     fn do_build(self) -> BodyReader<'a> {
         BodyReader::new(
-            LimitReader::new(self.handler, self.limit),
+            self.handler,
+            self.limit,
             &self.info,
             self.info.body_mode,
             self.lossy_utf8,
@@ -665,6 +673,7 @@ impl ResponseInfo {
     pub fn new(headers: &http::HeaderMap, body_mode: BodyMode) -> Self {
         let content_encoding = headers
             .get(header::CONTENT_ENCODING)
+            .filter(|_| body_mode != BodyMode::NoBody)
             .and_then(|v| v.to_str().ok())
             .map(ContentEncoding::from)
             .unwrap_or(ContentEncoding::None);
@@ -715,9 +724,11 @@ impl ResponseInfo {
 
     /// Whether the mime type indicats text.
     fn is_text(&self) -> bool {
+        // Media types are case-insensitive (RFC 9110 8.3.1).
         self.mime_type
             .as_deref()
-            .map(|s| s.starts_with("text/"))
+            .and_then(|s| s.get(..5))
+            .map(|s| s.eq_ignore_ascii_case("text/"))
             .unwrap_or(false)
     }
 }
@@ -732,14 +743,22 @@ fn split_content_type(content_type: &str) -> (Option<String>, Option<String>) {
 
     let mut charset = None;
 
-    for maybe_charset in split {
-        let maybe_charset = maybe_charset.trim();
-        if let Some(s) = maybe_charset.strip_prefix("charset=") {
-            charset = Some(s.to_string());
+    for param in split {
+        // Parameter names are case-insensitive, and a quoted value is
+        // equivalent to the unquoted token (RFC 9110 5.6.6).
+        let Some((name, value)) = param.trim().split_once('=') else {
+            continue;
+        };
+        if name.eq_ignore_ascii_case("charset") {
+            let value = value
+                .strip_prefix('"')
+                .and_then(|v| v.strip_suffix('"'))
+                .unwrap_or(value);
+            charset = Some(value.to_string());
         }
     }
 
-    (Some(mime_type.to_string()), charset)
+    (Some(mime_type.trim().to_string()), charset)
 }
 
 /// A reader of the response data.
@@ -755,7 +774,8 @@ fn split_content_type(content_type: &str) -> (Option<String>, Option<String>) {
 /// 4. If `Content-Length` is set, the returned reader is limited to this byte
 ///    length regardless of how many bytes the server sends.
 /// 5. If no length header, the reader is until server stream end.
-/// 6. The limit in the body method used to obtain the reader.
+/// 6. The limit in the body method used to obtain the reader applies to the bytes
+///    returned after all decoding and independently to gzip or Brotli input.
 ///
 /// Note: The reader is also limited by the [`Body::as_reader`] and
 /// [`Body::into_reader`] calls. If that limit is set very high, a malicious
@@ -782,7 +802,8 @@ fn split_content_type(content_type: &str) -> (Option<String>, Option<String>) {
 /// # Ok::<_, ureq::Error>(())
 /// ```
 pub struct BodyReader<'a> {
-    reader: MaybeLossyDecoder<CharsetDecoder<ContentDecoder<LimitReader<BodySourceRef<'a>>>>>,
+    // Limit the final output after all body decoding.
+    reader: LimitReader<MaybeLossyDecoder<CharsetDecoder<ContentDecoder<BodySourceRef<'a>>>>>,
     // If this reader is used as SendBody for another request, this
     // body mode can indiciate the content-length. Gzip, charset etc
     // would mean input is not same as output.
@@ -791,7 +812,8 @@ pub struct BodyReader<'a> {
 
 impl<'a> BodyReader<'a> {
     fn new(
-        reader: LimitReader<BodySourceRef<'a>>,
+        reader: BodySourceRef<'a>,
+        limit: u64,
         info: &ResponseInfo,
         incoming_body_mode: BodyMode,
         lossy_utf8: bool,
@@ -806,7 +828,7 @@ impl<'a> BodyReader<'a> {
             ContentEncoding::Gzip => {
                 debug!("Decoding gzip");
                 outgoing_body_mode = BodyMode::Chunked;
-                ContentDecoder::Gzip(Box::new(gzip::GzipDecoder::new(reader)))
+                ContentDecoder::Gzip(Box::new(gzip::GzipDecoder::new(reader, limit)))
             }
             #[cfg(not(feature = "gzip"))]
             ContentEncoding::Gzip => ContentDecoder::PassThrough(reader),
@@ -814,7 +836,7 @@ impl<'a> BodyReader<'a> {
             ContentEncoding::Brotli => {
                 debug!("Decoding brotli");
                 outgoing_body_mode = BodyMode::Chunked;
-                ContentDecoder::Brotli(Box::new(brotli::BrotliDecoder::new(reader)))
+                ContentDecoder::Brotli(Box::new(brotli::BrotliDecoder::new(reader, limit)))
             }
             #[cfg(not(feature = "brotli"))]
             ContentEncoding::Brotli => ContentDecoder::PassThrough(reader),
@@ -836,6 +858,8 @@ impl<'a> BodyReader<'a> {
         } else {
             MaybeLossyDecoder::PassThrough(reader)
         };
+
+        let reader = LimitReader::new(reader, limit);
 
         BodyReader {
             outgoing_body_mode,
@@ -943,13 +967,16 @@ impl fmt::Debug for Body {
 
 impl From<&str> for ContentEncoding {
     fn from(s: &str) -> Self {
-        match s {
-            "gzip" => ContentEncoding::Gzip,
-            "br" => ContentEncoding::Brotli,
-            _ => {
-                debug!("Unknown content-encoding: {}", s);
-                ContentEncoding::Unknown
-            }
+        // Content codings are case-insensitive tokens, and "x-gzip" is
+        // an alias for "gzip" (RFC 9110 8.4.1).
+        let s = s.trim();
+        if s.eq_ignore_ascii_case("gzip") || s.eq_ignore_ascii_case("x-gzip") {
+            ContentEncoding::Gzip
+        } else if s.eq_ignore_ascii_case("br") {
+            ContentEncoding::Brotli
+        } else {
+            debug!("Unknown content-encoding: {}", s);
+            ContentEncoding::Unknown
         }
     }
 }
@@ -1022,6 +1049,133 @@ mod test {
     }
 
     #[test]
+    fn content_type_with_quoted_or_uppercase_charset() {
+        init_test_log();
+        // RFC 9110 5.6.6: parameter names are case-insensitive, and a quoted
+        // parameter value is equivalent to the unquoted token.
+        for (path, content_type) in [
+            ("/quoted", "text/plain; charset=\"iso-8859-4\""),
+            ("/upper", "text/plain; Charset=iso-8859-4"),
+            ("/both", "text/plain;CHARSET=\"iso-8859-4\""),
+        ] {
+            set_handler(path, 200, &[("content-type", content_type)], b"{}");
+
+            let res = crate::get(format!("https://my.test{path}")).call().unwrap();
+            assert_eq!(res.body().mime_type(), Some("text/plain"));
+            assert_eq!(res.body().charset(), Some("iso-8859-4"), "{content_type}");
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "charset")]
+    fn read_to_string_with_quoted_charset() {
+        init_test_log();
+        set_handler(
+            "/get",
+            200,
+            &[
+                ("content-type", "text/plain; charset=\"ISO-8859-1\""),
+                ("content-length", "4"),
+            ],
+            b"caf\xe9",
+        );
+
+        let mut res = crate::get("https://my.test/get").call().unwrap();
+        let s = res.body_mut().read_to_string().unwrap();
+        assert_eq!(s, "caf\u{e9}");
+    }
+
+    #[test]
+    fn charset_name_must_be_followed_by_equals() {
+        let (_, charset) = super::split_content_type("text/plain; charset =iso-8859-1");
+        assert_eq!(charset, None);
+    }
+
+    #[test]
+    fn content_type_preserves_case_and_trims_whitespace_before_semicolon() {
+        init_test_log();
+        set_handler(
+            "/get",
+            200,
+            &[("content-type", "TEXT/PLAIN ; charset=\"iso-8859-4\"")],
+            b"{}",
+        );
+
+        let res = crate::get("https://my.test/get").call().unwrap();
+        assert_eq!(res.body().mime_type(), Some("TEXT/PLAIN"));
+        assert_eq!(res.body().charset(), Some("iso-8859-4"));
+    }
+
+    #[test]
+    #[cfg(feature = "charset")]
+    fn read_to_string_with_uppercase_text_media_type() {
+        init_test_log();
+        set_handler(
+            "/get",
+            200,
+            &[
+                ("content-type", "TEXT/PLAIN; charset=ISO-8859-1"),
+                ("content-length", "4"),
+            ],
+            b"caf\xe9",
+        );
+
+        let mut res = crate::get("https://my.test/get").call().unwrap();
+        let s = res.body_mut().read_to_string().unwrap();
+        assert_eq!(s, "caf\u{e9}");
+    }
+
+    #[test]
+    #[cfg(feature = "gzip")]
+    fn no_body_preserves_content_headers() {
+        init_test_log();
+        let headers = &[("content-encoding", "gzip"), ("content-length", "42")];
+        set_handler("/head_gzip", 200, headers, b"");
+        set_handler("/cached_gzip", 304, headers, b"");
+
+        let head = crate::head("https://my.test/head_gzip").call().unwrap();
+        let cached = crate::get("https://my.test/cached_gzip").call().unwrap();
+        for mut res in [head, cached] {
+            assert_eq!(res.headers()["content-encoding"], "gzip");
+            assert_eq!(res.headers()["content-length"], "42");
+            assert_eq!(res.body_mut().read_to_string().unwrap(), "");
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "gzip")]
+    fn content_encoding_gzip_is_case_insensitive() {
+        use std::io::Write;
+
+        init_test_log();
+        // RFC 9110 8.4.1: content codings are case-insensitive tokens,
+        // and "x-gzip" is an alias for "gzip".
+        for (path, encoding) in [("/upper", "GZip"), ("/alias", "x-gzip")] {
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            encoder.write_all(b"hello").unwrap();
+            let compressed = encoder.finish().unwrap();
+            let compressed_len = compressed.len().to_string();
+            set_handler(
+                path,
+                200,
+                &[
+                    ("content-encoding", encoding),
+                    ("content-length", &compressed_len),
+                ],
+                &compressed,
+            );
+
+            let mut res = crate::get(format!("https://my.test{path}")).call().unwrap();
+            assert!(
+                res.headers().get("content-encoding").is_none(),
+                "{encoding} should be decompressed and stripped"
+            );
+            assert_eq!(res.body_mut().read_to_string().unwrap(), "hello");
+        }
+    }
+
+    #[test]
     fn chunked_transfer() {
         init_test_log();
 
@@ -1042,6 +1196,49 @@ mod test {
         let mut res = crate::get("https://my.test/get").call().unwrap();
         let b = res.body_mut().read_to_string().unwrap();
         assert_eq!(b, "hello world!!!");
+    }
+
+    #[test]
+    fn mixed_case_chunked_transfer() {
+        init_test_log();
+        set_handler(
+            "/mixed",
+            200,
+            &[("transfer-encoding", "ChUnKeD")],
+            b"2\r\nok\r\n0\r\n\r\n",
+        );
+        let mut res = crate::get("https://my.test/mixed").call().unwrap();
+        assert_eq!(res.body_mut().read_to_string().unwrap(), "ok");
+    }
+
+    #[test]
+    fn unsupported_transfer_coding() {
+        init_test_log();
+        let te = "transfer-encoding";
+        for (path, headers) in [
+            ("/gzip", &[(te, "gzip")][..]),
+            ("/first", &[(te, "gzip, chunked")]),
+            ("/last", &[(te, "chunked, gzip")]),
+            ("/split", &[(te, "chunked"), (te, "gzip")]),
+            ("/redirect", &[(te, "gzip"), ("location", "/next")]),
+            ("/zero", &[(te, "gzip"), ("content-length", "0")]),
+            ("/twice", &[(te, "chunked, chunked")]),
+        ] {
+            let status = if path == "/redirect" { 302 } else { 200 };
+            set_handler(path, status, headers, b"");
+            let result = crate::get(format!("https://my.test{path}")).call();
+            assert!(matches!(result, Err(Error::Protocol(_))), "{path}");
+        }
+    }
+
+    #[test]
+    fn transfer_coding_without_a_body() {
+        init_test_log();
+        let headers = &[("transfer-encoding", "gzip")];
+        set_handler("/head", 200, headers, b"");
+        set_handler("/cached", 304, headers, b"");
+        crate::head("https://my.test/head").call().unwrap();
+        crate::get("https://my.test/cached").call().unwrap();
     }
 
     #[test]

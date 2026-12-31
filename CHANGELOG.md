@@ -1,6 +1,59 @@
 # Unreleased
 
+  * Read text bodies in chunks larger than 8 bytes #1270
+  * Fix text bodies ending early when input decodes to nothing #1272
+  * Alternate between IPv6 and IPv4 addresses when connecting #1271
+  * Bound charset decoder buffering when reading in small chunks #1273
+  * Ignore proxy environment variables under CGI #1276
   * Reuse cached TLS setup for request level config with the agent's TLS config #1226
+
+# 3.6.1
+
+  * Avoid duplicate ports in proxy CONNECT requests with local target resolution #1267
+  * Preserve Content-Encoding and Content-Length on HEAD and 304 responses #1269
+  * Count file uploads from the current position and send pipes chunked #1261
+  * Match unbracketed IPv6 addresses in NO_PROXY, such as `::1` #1260
+  * Treat a trailing dot in NO_PROXY as an exact host match. Use `192.168.*` for prefixes #1265
+  * Decode mixed-case content encodings, `x-gzip` and mixed-case text media types #1256
+  * Redact URIs in HTTPS-only and missing-scheme errors #1236
+  * Exclude IPv4-mapped addresses from IPv6-only resolution #1236
+  * Handle timeout deadlines beyond the clock range #1236
+  * Validate the user agent sent in proxy CONNECT requests #1236
+  * Omit cookie values from Agent debug output #1236
+  * Preserve upload scratch capacity alongside unread response bytes #1236
+  * Handle buffered final responses while awaiting 100 Continue #1236
+  * Propagate TLS transport write failures before connection reuse #1236
+  * Apply response body limits to compressed input as well as output #1236
+  * Reject proxy builder hosts that alter the parsed endpoint #1236
+  * Validate HTTP framing at the end of a Brotli stream #1236
+  * Enforce remaining TLS adapter deadlines #1236
+  * Return an I/O error when a resolver thread cannot start #1236
+  * Return TLS errors for unavailable provider configurations #1236
+  * Enforce the per-host pool limit when returning a connection #1236
+  * Avoid reparsing response heads on every transport read #1236
+  * Check cookie scope against the request URI #1236
+  * Honor explicit Cookie headers when using a cookie jar #1236
+  * Forward plain HTTP via HTTP(S) proxies by default. Use `force_tunnel(true)` to keep using CONNECT #1242
+  * Trim whitespace around NO_PROXY entries #1253
+  * Recognize quoted and mixed-case `charset` parameters in Content-Type #1250
+  * Escape quotes and newlines in multipart field names and filenames #1255
+  * Return an error when a request body is shorter than its Content-Length #1258
+  * Avoid a panic when adding parameters to a non-ASCII query #1259
+
+# 3.6.0
+
+  * Default to aws-lc-rs for rustls for hybrid post-quantum (PQC) key exchange #1248
+  * Reuse connections after reading exactly the response Content-Length #1246
+  * Expose the encoded multipart body length via `Form::content_length` #1235
+  * Honor connection deadlines during CONNECT and TCP fallback #1233
+  * Update cookie to 0.18.3 for RUSTSEC-2026-0594 #1240
+  * Tolerate socket timeout updates on iOS, tvOS, watchOS and visionOS, as on macOS #1244
+
+# 3.5.2
+
+  * Apply response body limits after all decoding #1231
+  * Accept response bodies exactly at the size limit #1231
+  * Try the next address on NetworkDown errors #1230
 
 # 3.5.1
 
