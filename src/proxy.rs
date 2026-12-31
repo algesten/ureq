@@ -1,3 +1,5 @@
+use base64::Engine;
+use base64::prelude::BASE64_STANDARD;
 use std::convert::{TryFrom, TryInto};
 use std::fmt;
 use std::sync::Arc;
@@ -7,7 +9,7 @@ use http::Uri;
 
 use crate::Error;
 use crate::http;
-use crate::util::{AuthorityExt, DebugUri};
+use crate::util::{AuthorityExt, DebugUri, strip_ipv6_brackets};
 
 #[cfg(all(windows, feature = "win-system-proxy"))]
 const REGISTRY_PATH: &str = r#"Software\Microsoft\Windows\CurrentVersion\Internet Settings"#;
@@ -16,9 +18,11 @@ const REGISTRY_PATH: &str = r#"Software\Microsoft\Windows\CurrentVersion\Interne
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[non_exhaustive]
 pub enum ProxyProtocol {
-    /// CONNECT proxy over HTTP
+    /// HTTP proxy: plain-HTTP requests are forwarded, others use a CONNECT tunnel
+    /// (see [`ProxyBuilder::force_tunnel()`])
     Http,
-    /// CONNECT proxy over HTTPS
+    /// HTTPS proxy: plain-HTTP requests are forwarded, others use a CONNECT tunnel
+    /// (see [`ProxyBuilder::force_tunnel()`])
     Https,
     /// A SOCKS4 proxy
     Socks4,
@@ -79,9 +83,18 @@ impl ProxyProtocol {
 /// * `SOCKS4A`: SOCKS4A proxy (requires **socks-proxy** feature)
 /// * `SOCKS5`: SOCKS5 proxy (requires **socks-proxy** feature)
 ///
+/// # Forwarding plain HTTP
+///
+/// By default, requests to `http://` targets are sent to an `http` or `https` proxy with the
+/// full URL as request target (absolute-form, RFC 9112 section 3.2.2), and `https://`
+/// targets are tunnelled with CONNECT. This also applies to proxies created with
+/// [`Proxy::new()`] or [`Proxy::try_from_env()`]. With [`ProxyBuilder::force_tunnel()`] every
+/// request is tunnelled with CONNECT, as ureq 3.0 to 3.6 did. SOCKS proxies are not affected.
+///
 /// # DNS Resolution
 ///
-/// The `resolve_target` setting controls where DNS resolution happens:
+/// For forwarded HTTP requests, the proxy always resolves the target.
+/// For tunneled requests, `resolve_target` controls where DNS resolution happens:
 ///
 /// * When `true`: DNS resolution happens locally before connecting to the proxy.
 ///   The resolved IP address is sent to the proxy.
@@ -128,6 +141,7 @@ struct ProxyInner {
     from_env: bool,
     resolve_target: bool,
     no_proxy: Option<NoProxy>,
+    force_tunnel: bool,
 }
 
 impl Proxy {
@@ -157,7 +171,7 @@ impl Proxy {
     /// * `john:smith@socks.google.com:8000`
     /// * `localhost`
     pub fn new(proxy: &str) -> Result<Self, Error> {
-        Self::new_with_flag(proxy, None, false, None)
+        Self::new_with_flag(proxy, None, false, None, false)
     }
 
     /// Creates a proxy config using a builder.
@@ -170,6 +184,7 @@ impl Proxy {
             password: None,
             resolve_target: p.default_resolve_target(),
             no_proxy: None,
+            force_tunnel: false,
         }
     }
 
@@ -178,6 +193,7 @@ impl Proxy {
         no_proxy: Option<NoProxy>,
         from_env: bool,
         resolve_target: Option<bool>,
+        force_tunnel: bool,
     ) -> Result<Self, Error> {
         let mut uri = proxy.parse::<Uri>().or(Err(Error::InvalidProxyUrl))?;
 
@@ -208,6 +224,7 @@ impl Proxy {
             from_env,
             resolve_target,
             no_proxy,
+            force_tunnel,
         };
 
         Ok(Self {
@@ -228,6 +245,9 @@ impl Proxy {
     /// which hosts should bypass the proxy. This supports various pattern types including
     /// exact hostnames, wildcard suffixes, and dot suffixes.
     ///
+    /// Under CGI, detected by `REQUEST_METHOD` being set, the environment is ignored since
+    /// a client can set `HTTP_PROXY` by sending a `Proxy` header.
+    ///
     /// Returns `None` if no environment variable is set or the URI is invalid.
     pub fn try_from_env() -> Option<Self> {
         const TRY_ENV: &[&str] = &[
@@ -239,10 +259,15 @@ impl Proxy {
             "http_proxy",
         ];
 
+        // Under CGI, a `Proxy` request header becomes HTTP_PROXY.
+        if std::env::var_os("REQUEST_METHOD").is_some() {
+            return None;
+        }
+
         let no_proxy = NoProxy::try_from_env();
         for attempt in TRY_ENV {
             if let Ok(env) = std::env::var(attempt) {
-                if let Ok(proxy) = Self::new_with_flag(&env, no_proxy.clone(), true, None) {
+                if let Ok(proxy) = Self::new_with_flag(&env, no_proxy.clone(), true, None, false) {
                     return Some(proxy);
                 }
             }
@@ -269,7 +294,8 @@ impl Proxy {
                 .get_value::<String, _>("ProxyServer")
                 .ok()
                 .and_then(|proxy| {
-                    Self::new_with_flag(&format!("http://{proxy}"), no_proxy, true, None).ok()
+                    Self::new_with_flag(&format!("http://{proxy}"), no_proxy, true, None, false)
+                        .ok()
                 })
         }
         #[cfg(not(all(windows, feature = "win-system-proxy")))]
@@ -331,6 +357,26 @@ impl Proxy {
         self.inner.resolve_target
     }
 
+    /// Whether every request is tunnelled with CONNECT, instead of forwarding plain HTTP.
+    ///
+    /// See [`ProxyBuilder::force_tunnel()`]. Defaults to `false`.
+    pub fn force_tunnel(&self) -> bool {
+        self.inner.force_tunnel
+    }
+
+    /// The Basic `Proxy-Authorization` header value, if credentials are set.
+    pub(crate) fn basic_auth_value(&self) -> Option<String> {
+        if self.inner.username.is_none() && self.inner.password.is_none() {
+            return None;
+        }
+        let user = self.username().unwrap_or_default();
+        let pass = self.password().unwrap_or_default();
+        let creds = BASE64_STANDARD.encode(format!("{}:{}", user, pass));
+        // "Basic" in canonical casing: the scheme is case-insensitive per
+        // RFC 9110, but some proxies reject the lowercase form outright.
+        Some(format!("Basic {}", creds))
+    }
+
     /// Tells if this entry matches anything on the NO_PROXY list.
     ///
     /// This method is used by Proxy Connectors to decide if a connection to the given host
@@ -371,10 +417,14 @@ pub struct ProxyBuilder {
     password: Option<String>,
     resolve_target: bool,
     no_proxy: Option<NoProxy>,
+    force_tunnel: bool,
 }
 
 impl ProxyBuilder {
     /// Set the proxy hostname
+    ///
+    /// The value is a host name or IP address only (IPv6 in brackets, `[::1]`). The port
+    /// and credentials have their own setters.
     ///
     /// Defaults to `localhost`. Invalid hostnames surface in [`ProxyBuilder::build()`].
     pub fn host(mut self, host: &str) -> Self {
@@ -422,6 +472,29 @@ impl ProxyBuilder {
     /// in the "normal" case, we let the proxy itself resolve host names.
     pub fn resolve_target(mut self, do_resolve: bool) -> Self {
         self.resolve_target = do_resolve;
+        self
+    }
+
+    /// Tunnel every request with CONNECT, instead of forwarding plain HTTP.
+    ///
+    /// By default, requests to `http://` targets are sent to an `http` or `https` proxy
+    /// with the full URL as request target (absolute-form, RFC 9112 section 3.2.2), and
+    /// `https://` targets are tunnelled with CONNECT. A proxy from [`Proxy::new()`] or
+    /// [`Proxy::try_from_env()`] forwards too. When `true`, all requests are tunnelled
+    /// with CONNECT, as ureq 3.0 to 3.6 did. Ignored for SOCKS proxies.
+    ///
+    /// The proxy resolves the target of a forwarded request, whatever
+    /// [`resolve_target()`](Self::resolve_target) says.
+    ///
+    /// For forwarded requests, the proxy's own answers, such as
+    /// `407 Proxy Authentication Required`, `403` or `502`, come back as ordinary
+    /// responses (so [`Error::StatusCode`] when
+    /// [`http_status_as_error`](crate::config::ConfigBuilder::http_status_as_error) is on)
+    /// rather than [`Error::ConnectProxyFailed`] as for tunnelled requests.
+    ///
+    /// Defaults to `false`.
+    pub fn force_tunnel(mut self, v: bool) -> Self {
+        self.force_tunnel = v;
         self
     }
 
@@ -477,7 +550,21 @@ impl ProxyBuilder {
         // validation and normalization in new_with_flag. This could be refactored
         // in the future.
         let proxy = format!("{}://{}{}:{}", self.protocol, userpass, host, port);
-        Proxy::new_with_flag(&proxy, self.no_proxy, false, Some(self.resolve_target))
+        let proxy = Proxy::new_with_flag(
+            &proxy,
+            self.no_proxy,
+            false,
+            Some(self.resolve_target),
+            self.force_tunnel,
+        )?;
+
+        // The host went verbatim into the uri above. A uri delimiter in it (`/`, `?`,
+        // `#`, `@`, `:`) makes the parsed proxy differ from the one that was configured.
+        if host.is_empty() || proxy.host() != host || proxy.port() != port {
+            return Err(Error::InvalidProxyUrl);
+        }
+
+        Ok(proxy)
     }
 }
 
@@ -488,6 +575,10 @@ fn decode_userinfo(value: &str) -> Result<String, Error> {
         .map_err(|_| Error::InvalidProxyUrl)
 }
 
+#[allow(
+    clippy::try_from_instead_of_from_str,
+    reason = "Keep the public TryFrom<&str> implementation for existing callers"
+)]
 impl TryFrom<&str> for ProxyProtocol {
     type Error = Error;
 
@@ -552,7 +643,8 @@ impl NoProxy {
     ///
     /// ## Supported Pattern Types
     ///
-    /// * **Exact match**: `localhost`, `127.0.0.1` - matches the exact hostname (case-insensitive)
+    /// * **Exact match**: `localhost`, `127.0.0.1`, `::1` - matches the exact hostname
+    ///   (case-insensitive). Brackets around an IPv6 address are optional.
     /// * **Wildcard suffix**: `*.example.com` - matches any subdomain of example.com
     /// * **Dot suffix**: `.example.com` - matches any subdomain of example.com (but not example.com itself)
     /// * **Match all**: `*` - bypasses proxy for all requests
@@ -576,8 +668,7 @@ impl NoProxy {
 
         for attempt in TRY_ENV {
             if let Ok(env) = std::env::var(attempt) {
-                let inner = env.split(',').filter_map(NoProxyEntry::try_parse).collect();
-                return Some(Self { inner });
+                return Some(Self::parse_env(&env));
             }
         }
 
@@ -609,6 +700,17 @@ impl NoProxy {
         None
     }
 
+    /// Parse the comma separated value of `NO_PROXY`. Entries are trimmed, so
+    /// `localhost, example.com` works like `localhost,example.com`.
+    fn parse_env(env: &str) -> Self {
+        let inner = env
+            .split(',')
+            .map(str::trim)
+            .filter_map(NoProxyEntry::try_parse)
+            .collect();
+        Self { inner }
+    }
+
     pub fn is_no_proxy(&self, host: &str) -> bool {
         self.inner.iter().any(|entry| entry.matches(host))
     }
@@ -628,8 +730,7 @@ impl NoProxyEntry {
                     .collect::<String>()
                     .to_ascii_lowercase(),
             ),
-            u if u.ends_with(".") => Self::HostPrefix(u.to_ascii_lowercase()),
-            _ => Self::ExactHost(u.to_ascii_lowercase()),
+            _ => Self::ExactHost(exact_host(u).to_ascii_lowercase()),
         };
         Some(entry)
     }
@@ -638,6 +739,7 @@ impl NoProxyEntry {
         match self {
             NoProxyEntry::MatchAll => true,
             NoProxyEntry::ExactHost(pattern) => {
+                let host = exact_host(host);
                 // Fast path: if host is already lowercase, do direct comparison
                 if host.chars().all(|c| !c.is_ascii_uppercase()) {
                     pattern == host
@@ -676,12 +778,58 @@ impl NoProxyEntry {
     }
 }
 
+fn exact_host(host: &str) -> &str {
+    // Uri::host() keeps the brackets even for non-IPv6 hosts like [localhost].
+    if host.starts_with('[') && host.contains(':') {
+        return strip_ipv6_brackets(host);
+    }
+    host.strip_suffix('.').unwrap_or(host)
+}
+
 #[cfg(test)]
 mod tests {
     use assert_no_alloc::*;
     use std::str::FromStr;
 
     use super::*;
+
+    #[test]
+    fn force_tunnel_defaults_to_false() {
+        assert!(!Proxy::new("http://localhost").unwrap().force_tunnel());
+        let builder = Proxy::builder(ProxyProtocol::Http);
+        assert!(!builder.build().unwrap().force_tunnel());
+    }
+
+    #[test]
+    fn force_tunnel_setter() {
+        let proxy = Proxy::builder(ProxyProtocol::Http)
+            .force_tunnel(true)
+            .build()
+            .unwrap();
+        assert!(proxy.force_tunnel());
+    }
+
+    #[test]
+    fn force_tunnel_is_part_of_equality() {
+        let off = Proxy::builder(ProxyProtocol::Http).build().unwrap();
+        let on = Proxy::builder(ProxyProtocol::Http)
+            .force_tunnel(true)
+            .build()
+            .unwrap();
+        assert_ne!(off, on);
+    }
+
+    #[test]
+    fn basic_auth_value_encodes_credentials() {
+        let proxy = Proxy::new("http://user:pass@localhost").unwrap();
+        assert_eq!(proxy.basic_auth_value().unwrap(), "Basic dXNlcjpwYXNz");
+        assert!(
+            Proxy::new("http://localhost")
+                .unwrap()
+                .basic_auth_value()
+                .is_none()
+        );
+    }
 
     #[test]
     fn parse_proxy_fakeproto() {
@@ -837,6 +985,54 @@ mod tests {
     }
 
     #[test]
+    fn no_proxy_trailing_dot_is_exact_host() {
+        // A trailing dot is the root label of the same FQDN, not a prefix
+        // pattern: `example.com.` must not bypass the proxy for hosts under
+        // a different domain such as `example.com.evil.com`.
+        for entry in ["example.com", "example.com."] {
+            let no_proxy = NoProxy::parse_env(entry);
+            assert!(no_proxy.is_no_proxy("example.com"), "{entry}");
+            assert!(no_proxy.is_no_proxy("example.com."), "{entry}");
+            assert!(!no_proxy.is_no_proxy("example.com.evil.com"), "{entry}");
+            assert!(!no_proxy.is_no_proxy("api.example.com"), "{entry}");
+        }
+    }
+
+    #[test]
+    fn no_proxy_explicit_prefix() {
+        let no_proxy = NoProxy::parse_env("example.com.*,192.168.*");
+        assert!(no_proxy.is_no_proxy("example.com.test"));
+        assert!(no_proxy.is_no_proxy("192.168.1.1"));
+        assert!(!no_proxy.is_no_proxy("example.com"));
+    }
+
+    #[test]
+    fn no_proxy_ipv6_address_with_or_without_brackets() {
+        let uri = Uri::from_static("http://[fe80::a]/");
+        for entry in ["fe80::a", "[fe80::a]", "FE80::A"] {
+            let p = Proxy::builder(ProxyProtocol::Http)
+                .no_proxy(entry)
+                .build()
+                .unwrap();
+            assert!(p.is_no_proxy(&uri), "{entry}");
+        }
+    }
+
+    #[test]
+    fn no_proxy_only_strips_paired_ipv6_brackets_for_exact_matches() {
+        let host = "[::1]";
+        for entry in ["[::1", "::1]", "[[::1]]", "::1*"] {
+            assert!(!NoProxy::parse_env(entry).is_no_proxy(host), "{entry}");
+        }
+        assert!(NoProxy::parse_env("[::*").is_no_proxy(host));
+        assert!(!NoProxy::parse_env("[localhost]").is_no_proxy("localhost"));
+        let uri = Uri::from_static("http://[localhost]/");
+        let host = uri.host().unwrap();
+        assert!(!NoProxy::parse_env("localhost").is_no_proxy(host));
+        assert!(NoProxy::parse_env("[localhost]").is_no_proxy(host));
+    }
+
+    #[test]
     fn no_proxy_wildcard_suffix_matching() {
         let p = Proxy::builder(ProxyProtocol::Http)
             .host("proxy.example.com")
@@ -958,6 +1154,17 @@ mod tests {
     }
 
     #[test]
+    fn no_proxy_env_entries_are_trimmed() {
+        let no_proxy = NoProxy::parse_env("localhost, *.dev ,  .staging,\t127.0.0.1");
+
+        assert!(no_proxy.is_no_proxy("localhost"));
+        assert!(no_proxy.is_no_proxy("api.dev"));
+        assert!(no_proxy.is_no_proxy("app.staging"));
+        assert!(no_proxy.is_no_proxy("127.0.0.1"));
+        assert!(!no_proxy.is_no_proxy("docs.rs"));
+    }
+
+    #[test]
     fn no_proxy_case_insensitive_matching() {
         let p = Proxy::builder(ProxyProtocol::Http)
             .host("proxy.example.com")
@@ -1048,13 +1255,13 @@ mod tests {
 
     #[test]
     fn proxy_empty_env_url() {
-        let result = Proxy::new_with_flag("", None, false, None);
+        let result = Proxy::new_with_flag("", None, false, None, false);
         assert!(result.is_err());
     }
 
     #[test]
     fn proxy_invalid_env_url() {
-        let result = Proxy::new_with_flag("r32/?//52:**", None, false, None);
+        let result = Proxy::new_with_flag("r32/?//52:**", None, false, None, false);
         assert!(result.is_err());
     }
 
@@ -1123,5 +1330,58 @@ mod tests {
         assert_eq!(proxy.username(), Some("user/name"));
         assert_eq!(proxy.password(), Some("p:ss ?#é"));
         assert_eq!(proxy.host(), "localhost");
+    }
+
+    #[test]
+    fn proxy_builder_host() {
+        for host in ["my-proxy.com", "My-Proxy.COM", "10.0.0.1", "[::1]"] {
+            let proxy = Proxy::builder(ProxyProtocol::Http)
+                .host(host)
+                .port(3128)
+                .username("user")
+                .password("secret")
+                .build()
+                .unwrap();
+
+            assert_eq!(proxy.host(), host);
+            assert_eq!(proxy.port(), 3128);
+            assert_eq!(proxy.username(), Some("user"));
+            assert_eq!(proxy.password(), Some("secret"));
+        }
+    }
+
+    #[test]
+    fn proxy_builder_rejects_host_with_uri_delimiters() {
+        const INVALID: &[&str] = &[
+            "",
+            "evil.test/",
+            "evil.test/.my-proxy.com",
+            "evil.test:8080/.my-proxy.com",
+            "evil.test?.my-proxy.com",
+            "evil.test#.my-proxy.com",
+            "my-proxy.com@evil.test",
+            "my-proxy.com:8080",
+            "my-proxy.com:",
+            "[::1]:8080",
+            "[::1].my-proxy.com",
+            "::1",
+            "my proxy.com",
+            "my%2Dproxy.com",
+        ];
+
+        for host in INVALID {
+            for with_credentials in [false, true] {
+                let mut builder = Proxy::builder(ProxyProtocol::Http).host(host).port(3128);
+                if with_credentials {
+                    builder = builder.username("user").password("secret");
+                }
+
+                let result = builder.build();
+                assert!(
+                    matches!(result, Err(Error::InvalidProxyUrl)),
+                    "host {host:?} should be rejected"
+                );
+            }
+        }
     }
 }

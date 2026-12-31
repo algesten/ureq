@@ -33,7 +33,7 @@ impl ConnectionPool {
         max_idle_age: Duration,
         use_pool: bool,
     ) -> Result<Connection, Error> {
-        let key = details.into();
+        let key = PoolKey::from(details);
 
         let mut pool = self.pool.lock().unwrap();
         if pool.closed {
@@ -63,7 +63,6 @@ impl ConnectionPool {
                 // its newly established connection to the Agent's pool.
                 Weak::new()
             },
-            position_per_host: None,
         };
 
         Ok(conn)
@@ -128,26 +127,6 @@ pub(crate) struct Connection {
     key: PoolKey,
     last_use: Instant,
     pool: Weak<Mutex<Pool>>,
-
-    /// Used to prune max_idle_connections_by_host.
-    ///
-    /// # Example
-    ///
-    /// If we have a max idle per hosts set to 3, and we have the following LRU:
-    ///
-    /// ```text
-    /// [B, A, A, B, A, B, A]
-    /// ```
-    ///
-    /// This field is used to enumerate the elements per host reverse:
-    ///
-    /// ```text
-    /// [B2, A3, A2, B1, A1, B0, A0]
-    /// ```
-    ///
-    /// Once we have that enumeration, we can drop elements from the front where there
-    /// position_per_host >= idle_per_host.
-    position_per_host: Option<usize>,
 }
 
 impl Connection {
@@ -214,7 +193,6 @@ impl Connection {
         }
 
         pool.add(self);
-        pool.purge(now);
     }
 
     pub fn is_tls(&self) -> bool {
@@ -230,7 +208,8 @@ impl Connection {
     }
 }
 
-/// The pool key is the Scheme, Authority from the uri and the Proxy setting
+/// Forwarded requests share connections by proxy. Other connections are keyed
+/// by the destination scheme and authority and the proxy setting.
 ///
 ///
 /// ```notrust
@@ -247,19 +226,26 @@ impl Connection {
 struct PoolKey(Arc<PoolKeyInner>);
 
 impl PoolKey {
-    fn new(uri: &Uri, proxy: Option<&Proxy>) -> Self {
-        let inner = PoolKeyInner(
-            uri.scheme().expect("uri with scheme").clone(),
-            uri.authority().expect("uri with authority").clone(),
-            proxy.cloned(),
-        );
+    fn for_destination(uri: &Uri, proxy: Option<&Proxy>) -> Self {
+        let inner = PoolKeyInner::Destination {
+            scheme: uri.scheme().expect("uri with scheme").clone(),
+            authority: uri.authority().expect("uri with authority").clone(),
+            proxy: proxy.cloned(),
+        };
 
         PoolKey(Arc::new(inner))
     }
 }
 
 #[derive(PartialEq, Eq)]
-struct PoolKeyInner(Scheme, Authority, Option<Proxy>);
+enum PoolKeyInner {
+    Destination {
+        scheme: Scheme,
+        authority: Authority,
+        proxy: Option<Proxy>,
+    },
+    ForwardProxy(Proxy),
+}
 
 #[derive(Debug)]
 struct Pool {
@@ -304,13 +290,6 @@ impl Pool {
             self.lru.pop_front();
         }
 
-        self.update_position_per_host();
-
-        let max = self.max_idle_connections_per_host;
-
-        // unwrap is ok because update_position_per_host() should have set all
-        self.lru.retain(|c| c.position_per_host.unwrap() < max);
-
         // Evicting idle connections can expire their shutdown handles.
         self.shutdown_handles.retain(|h| h.strong_count() > 0);
     }
@@ -319,39 +298,25 @@ impl Pool {
         self.lru.front().map(|c| c.age(now)) > Some(self.max_idle_age)
     }
 
-    fn update_position_per_host(&mut self) {
-        // Reset position counters
-        for c in &mut self.lru {
-            c.position_per_host = None;
-        }
-
-        loop {
-            let maybe_uncounted = self
-                .lru
-                .iter()
-                .rev()
-                .find(|c| c.position_per_host.is_none());
-
-            let Some(uncounted) = maybe_uncounted else {
-                break; // nothing more to count.
-            };
-
-            let key_to_count = uncounted.key.clone();
-
-            for (position, c) in self
-                .lru
-                .iter_mut()
-                .rev()
-                .filter(|c| c.key == key_to_count)
-                .enumerate()
-            {
-                c.position_per_host = Some(position);
-            }
-        }
-    }
-
     fn add(&mut self, conn: Connection) {
-        self.lru.push_back(conn)
+        let key = conn.key.clone();
+        let now = conn.last_use;
+        self.lru.push_back(conn);
+        self.purge(now);
+
+        // Only the host of the added connection can have gone over the per host
+        // limit, and only by this one connection. Checking that here, for this
+        // host alone, keeps purge() from comparing the keys of all idle
+        // connections with each other on every request. The keys hold the uri
+        // authority, which a redirect can make very long.
+        let same_host = self.lru.iter().filter(|c| c.key == key).count();
+
+        if same_host > self.max_idle_connections_per_host {
+            // Drop the oldest connection of this host.
+            // unwrap is ok because we just added one with this key.
+            let oldest = self.lru.iter().position(|c| c.key == key).unwrap();
+            self.lru.remove(oldest);
+        }
     }
 
     fn get(&mut self, key: &PoolKey, max_idle_age: Duration, now: Instant) -> Option<Connection> {
@@ -396,17 +361,32 @@ impl fmt::Debug for Connection {
 
 impl fmt::Debug for PoolKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PoolKey")
-            .field("scheme", &self.0.0)
-            .field("authority", &DebugAuthority(&self.0.1))
-            .field("proxy", &self.0.2)
-            .finish()
+        match self.0.as_ref() {
+            PoolKeyInner::Destination {
+                scheme,
+                authority,
+                proxy,
+            } => f
+                .debug_struct("PoolKey")
+                .field("scheme", scheme)
+                .field("authority", &DebugAuthority(authority))
+                .field("proxy", proxy)
+                .finish(),
+            PoolKeyInner::ForwardProxy(proxy) => {
+                f.debug_tuple("PoolKey::ForwardProxy").field(proxy).finish()
+            }
+        }
     }
 }
 
 impl<'a, 'b> From<&'a ConnectionDetails<'b>> for PoolKey {
     fn from(details: &'a ConnectionDetails) -> Self {
-        PoolKey::new(details.uri, details.config.proxy())
+        if let Some(proxy) = details.config.forward_proxy(details.uri) {
+            return PoolKey(Arc::new(PoolKeyInner::ForwardProxy(proxy.clone())));
+        }
+        // Keep the configured proxy in the key even when the target bypasses it.
+        // Custom connectors may use that configuration to choose a transport.
+        PoolKey::for_destination(details.uri, details.config.proxy())
     }
 }
 
@@ -415,9 +395,8 @@ mod test {
     use super::*;
 
     #[test]
-    fn poolkey_new() {
-        // Test that PoolKey::new() does not panic on unrecognized schemes.
-        PoolKey::new(&Uri::from_static("zzz://example.com"), None);
+    fn destination_pool_key_accepts_unrecognized_schemes() {
+        PoolKey::for_destination(&Uri::from_static("zzz://example.com"), None);
     }
 
     #[test]
@@ -437,6 +416,68 @@ mod test {
         assert_eq!(res.body_mut().read_to_string().unwrap(), "hello");
 
         assert_eq!(agent.pool_count(), 0);
+    }
+
+    #[test]
+    fn reuse_after_reading_exactly_content_length() {
+        use crate::test::init_test_log;
+        use crate::transport::set_handler;
+        use std::io::Read;
+
+        init_test_log();
+
+        // A reader that knows the length and stops at the last byte never
+        // asks for the end of the body. The connection is still complete.
+        set_handler("/exact", 200, &[("content-length", "5")], b"hello");
+
+        let agent = crate::Agent::new_with_defaults();
+        let mut res = agent.get("https://example.test/exact").call().unwrap();
+        let mut buf = [0; 5];
+        res.body_mut().as_reader().read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"hello");
+
+        assert_eq!(agent.pool_count(), 1);
+    }
+
+    #[test]
+    fn no_reuse_before_the_whole_body_is_read() {
+        use crate::test::init_test_log;
+        use crate::transport::set_handler;
+        use std::io::Read;
+
+        init_test_log();
+
+        set_handler("/partial", 200, &[("content-length", "5")], b"hello");
+
+        let agent = crate::Agent::new_with_defaults();
+        let mut res = agent.get("https://example.test/partial").call().unwrap();
+        let mut buf = [0; 3];
+        res.body_mut().as_reader().read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"hel");
+        assert_eq!(agent.pool_count(), 0);
+
+        drop(res);
+        assert_eq!(agent.pool_count(), 0);
+    }
+
+    #[test]
+    fn close_delimited_body_survives_partial_read() {
+        use crate::transport::set_handler;
+        use std::io::Read;
+
+        set_handler("/until-close", 200, &[("connection", "close")], b"hello");
+        let agent = crate::Agent::new_with_defaults();
+        let mut res = agent
+            .get("https://example.test/until-close")
+            .call()
+            .unwrap();
+        let mut reader = res.body_mut().as_reader();
+        let mut first = [0; 1];
+        reader.read_exact(&mut first).unwrap();
+        let mut rest = [0; 4];
+        reader.read_exact(&mut rest).unwrap();
+        assert_eq!(&first, b"h");
+        assert_eq!(&rest, b"ello");
     }
 }
 
@@ -562,6 +603,34 @@ mod config_pooling_tests {
                 .user_agent("custom")
                 .build(),
         );
+    }
+
+    #[test]
+    fn forwarded_and_direct_connections_to_same_authority_do_not_share_pool() {
+        let proxy = crate::Proxy::builder(crate::ProxyProtocol::Http)
+            .host("127.0.0.1")
+            .port(8080)
+            .no_proxy("127.0.0.1")
+            .build()
+            .unwrap();
+        let config = Agent::config_builder().proxy(Some(proxy)).build();
+        let agent = agent(config);
+
+        let request = |uri| {
+            agent
+                .get(uri)
+                .call()
+                .unwrap()
+                .body_mut()
+                .read_to_string()
+                .unwrap()
+        };
+        let forwarded = "http://forwarded.test/";
+        let direct = "http://127.0.0.1:8080/";
+        assert_eq!(request(forwarded), "1");
+        assert_eq!(request(direct), "2");
+        assert_eq!(request(forwarded), "1");
+        assert_eq!(request(direct), "2");
     }
 
     #[test]
@@ -697,10 +766,9 @@ mod shutdown_registry_tests {
             pool.register_shutdown(weak(&handle)).unwrap();
             pool.add(Connection {
                 transport: Box::new(IdleTransport { _handle: handle }),
-                key: PoolKey::new(&Uri::from_static("http://example.test/"), None),
+                key: PoolKey::for_destination(&Uri::from_static("http://example.test/"), None),
                 last_use: now,
                 pool: Weak::new(),
-                position_per_host: None,
             });
 
             pool.purge(now);
@@ -708,6 +776,33 @@ mod shutdown_registry_tests {
             assert!(pool.lru.is_empty());
             assert!(pool.shutdown_handles.is_empty());
         }
+    }
+
+    #[test]
+    fn add_drops_oldest_connection_over_per_host_limit() {
+        let config = Agent::config_builder()
+            .max_idle_connections_per_host(3)
+            .build();
+        let mut pool = Pool::new(&config);
+        let now = Instant::now();
+
+        let key = |uri| PoolKey::for_destination(&Uri::from_static(uri), None);
+        let (a, b) = ("http://a.test/", "http://b.test/");
+
+        // The fourth connection to a is one too many. Its oldest must go.
+        for uri in [a, b, a, a, a] {
+            pool.add(Connection {
+                transport: Box::new(IdleTransport {
+                    _handle: Arc::new(Flag::default()),
+                }),
+                key: key(uri),
+                last_use: now,
+                pool: Weak::new(),
+            });
+        }
+
+        let keys: Vec<_> = pool.lru.iter().map(|c| c.key.clone()).collect();
+        assert_eq!(keys, [b, a, a, a].map(key));
     }
 
     #[test]

@@ -177,7 +177,7 @@
 //! The default enabled features are: **rustls** and **gzip**.
 //!
 //! * **rustls** enables the rustls TLS implementation. This is the default for the the crate level
-//!   convenience calls (`ureq::get` etc). It currently uses `ring` as the TLS provider.
+//!   convenience calls (`ureq::get` etc). It currently uses `aws-lc-rs` as the TLS provider.
 //! * **native-tls** enables the native tls backend for TLS. Due to the risk of diamond dependencies
 //!   accidentally switching on an unwanted TLS implementation, `native-tls` is never picked up as
 //!   a default or used by the crate level convenience calls (`ureq::get` etc) – it must be configured
@@ -201,9 +201,8 @@
 //!
 //! These features are unstable and might change in a minor version.
 //!
-//! * **rustls-no-provider** Enables rustls, but does not enable webpki and any [`CryptoProvider`] such as `ring`.
-//!   Root certs and providers other than the default (currently `ring`) are never picked up from feature flags alone.
-//!   They must be configured on the agent.
+//! * **rustls-no-provider** Enables rustls without bundled root certificates or a [`CryptoProvider`].
+//!   Configure root certificates and select a cryptographic provider explicitly.
 //!
 //! * **native-tls-no-default** Enables native-tls, but does not enable webpki.
 //!   Root certs are never picked up from feature flags alone. They must be configured on the agent.
@@ -214,12 +213,13 @@
 //!
 //! ## rustls
 //!
-//! By default, ureq uses [`rustls` crate] with the `ring` cryptographic provider.
-//! As of Sep 2024, the `ring` provider has a higher chance of compiling successfully. If the user
-//! installs another process [default provider], that choice is respected.
+//! By default, ureq uses the [`rustls` crate] with the `aws-lc-rs` cryptographic provider.
+//! For post-quantum cryptography (PQC), it prefers hybrid key exchange
+//! when the server supports it.
+//! An agent-specific provider takes precedence, followed by any process-wide [default provider].
+//! The provider bundled by the `rustls` feature may change in a minor release.
 //!
-//! ureq does not guarantee to default to ring indefinitely. `rustls` as a feature flag will always
-//! work, but the specific crypto backend might change in a minor version.
+//! See the [AWS-LC build requirements] for platform-specific tooling.
 //!
 //! ```
 //! # #[cfg(feature = "rustls")]
@@ -229,13 +229,13 @@
 //! # } Ok::<_, ureq::Error>(())
 //! ```
 //!
-//! ### rustls without ring
+//! ### Selecting a rustls cryptographic provider
 //!
-//! ureq never changes TLS backend from feature flags alone. It is possible to compile ureq
-//! without ring, but it requires specific feature flags and configuring the [`Agent`].
-//!
-//! Since rustls is not semver 1.x, this requires non-semver-guaranteed API. I.e. ureq might
-//! change this behavior without a major version bump.
+//! Disable ureq's default features and enable `rustls-no-provider` to select a different
+//! provider, such as `ring`. Enable `rustls-webpki-roots` for the bundled root certificates
+//! and `gzip` to retain gzip support. Enable your chosen provider on your own `rustls`
+//! dependency and install it as the process-wide [default provider] at application startup,
+//! or configure it on the agent.
 //!
 //! Read more at [`TlsConfigBuilder::unversioned_rustls_crypto_provider`][crate::tls::TlsConfigBuilder::unversioned_rustls_crypto_provider].
 //!
@@ -424,7 +424,7 @@
 //!
 //! # Proxying
 //!
-//! ureq supports two kinds of proxies,  [`HTTP`] ([`CONNECT`]), [`SOCKS4`]/[`SOCKS5`],
+//! ureq supports two kinds of proxies,  [`HTTP`] (forwarding plain HTTP, [`CONNECT`] for the rest), [`SOCKS4`]/[`SOCKS5`],
 //! the former is always available while the latter must be enabled using the feature
 //! **socks-proxy**.
 //!
@@ -439,12 +439,15 @@
 //! `NO_PROXY` specifies hosts that bypass the proxy, supporting exact hosts, wildcard
 //! suffixes (`*.example.com`), dot suffixes (`.example.com`), and match-all (`*`).
 //!
+//! Under CGI, detected by `REQUEST_METHOD` being set, these variables are ignored since a
+//! client can set `HTTP_PROXY` by sending a `Proxy` header.
+//!
 //! ## Example using HTTP
 //!
 //! ```rust
 //! use ureq::{Agent, Proxy};
 //! # fn no_run() -> std::result::Result<(), ureq::Error> {
-//! // Configure an http connect proxy.
+//! // Configure an http proxy.
 //! let proxy = Proxy::new("http://user:password@cool.proxy:9090")?;
 //! let agent: Agent = Agent::config_builder()
 //!     .proxy(Some(proxy))
@@ -505,7 +508,7 @@
 //! ## Breaking changes in dependencies
 //!
 //! ureq relies on non-semver 1.x crates such as `rustls` and `native-tls`. Some scenarios, such
-//! as configuring `rustls` to not use `ring`, a user of ureq might need to interact with these
+//! as selecting a custom rustls cryptographic provider, a user of ureq might need to interact with these
 //! crates directly instead of going via ureq's provided API.
 //!
 //! Such changes can break when ureq updates dependencies. This is not considered a breaking change
@@ -530,6 +533,7 @@
 //! [`SOCKS4`]: https://en.wikipedia.org/wiki/SOCKS#SOCKS4
 //! [`SOCKS5`]: https://en.wikipedia.org/wiki/SOCKS#SOCKS5
 //! [`rustls` crate]: https://crates.io/crates/rustls
+//! [AWS-LC build requirements]: https://aws.github.io/aws-lc-rs/requirements/index.html
 //! [default provider]: https://docs.rs/rustls/latest/rustls/crypto/struct.CryptoProvider.html#method.install_default
 //! [`native-tls`]: https://crates.io/crates/native-tls
 //! [rustls-platform-verifier]: https://crates.io/crates/rustls-platform-verifier
@@ -1263,6 +1267,52 @@ pub(crate) mod test {
     }
 
     #[test]
+    #[cfg(all(feature = "cookies", feature = "_test"))]
+    fn request_cookie_header_overrides_jar() {
+        use crate::transport::set_handler_cb;
+        use std::sync::{Arc, Mutex};
+        init_test_log();
+
+        let agent = Agent::new_with_defaults();
+        let uri = Uri::from_static("http://cookie.test/cookie-override");
+
+        let mut jar = agent.cookie_jar_lock();
+        jar.insert(Cookie::parse("session=jar; Path=/", &uri).unwrap(), &uri)
+            .unwrap();
+        jar.release();
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen2 = seen.clone();
+        set_handler_cb("/cookie-override", 200, &[], &[], move |req| {
+            let all: Vec<_> = req
+                .headers()
+                .get_all("cookie")
+                .iter()
+                .map(|c| c.to_str().unwrap().to_string())
+                .collect();
+            seen2.lock().unwrap().push(all);
+        });
+
+        // A Cookie header set on the request is the only one sent.
+        agent
+            .get("http://cookie.test/cookie-override")
+            .header("Cookie", "session=request")
+            .call()
+            .unwrap();
+
+        // Without it, the jar is used.
+        agent
+            .get("http://cookie.test/cookie-override")
+            .call()
+            .unwrap();
+
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [["session=request"], ["session=jar"]]
+        );
+    }
+
+    #[test]
     #[cfg(all(feature = "_test", not(feature = "cookies")))]
     fn partial_redirect_when_following() {
         init_test_log();
@@ -1286,10 +1336,138 @@ pub(crate) mod test {
 
     #[test]
     #[cfg(feature = "_test")]
+    fn response_head_byte_by_byte() {
+        init_test_log();
+        // Empty lines, an interim response and then the response.
+        unversioned::transport::set_handler_raw("/head-byte-by-byte", |w| {
+            write_byte_by_byte(w, b"\r\n\nHTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\n")?;
+            write_byte_by_byte(w, b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n")?;
+            w.write_all(b"ok")
+        });
+
+        let mut res = get("http://my-host.com/head-byte-by-byte").call().unwrap();
+        assert_eq!(res.status(), 200);
+        assert_eq!(res.body_mut().read_to_string().unwrap(), "ok");
+    }
+
+    /// Write the bytes one at a time. Every write is one read for the client.
+    #[cfg(feature = "_test")]
+    fn write_byte_by_byte(w: &mut dyn io::Write, bytes: &[u8]) -> io::Result<()> {
+        bytes.chunks(1).try_for_each(|b| w.write_all(b))
+    }
+
+    #[test]
+    #[cfg(feature = "_test")]
+    fn interim_response_and_response_in_one_read() {
+        init_test_log();
+        unversioned::transport::set_handler_raw("/interim-one-read", |w| {
+            w.write_all(
+                b"HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\n\
+                HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+            )
+        });
+
+        let mut res = get("http://my-host.com/interim-one-read").call().unwrap();
+        assert_eq!(res.status(), 200);
+        assert_eq!(res.body_mut().read_to_string().unwrap(), "ok");
+    }
+
+    #[test]
+    #[cfg(all(feature = "_test", not(feature = "cookies")))]
+    fn partial_redirect_byte_by_byte() {
+        init_test_log();
+        // As /partial-redirect, the final \r\n is missing.
+        unversioned::transport::set_handler_raw("/partial-bytewise", |w| {
+            write_byte_by_byte(w, b"HTTP/1.1 302 OK\r\nLocation: /get\r\n")
+        });
+
+        let res = get("http://my-host.com/partial-bytewise").call().unwrap();
+        assert_eq!(res.status(), 200);
+    }
+
+    #[test]
+    #[cfg(feature = "_test")]
+    fn http_connect_proxy_byte_by_byte() {
+        init_test_log();
+        unversioned::transport::set_handler_raw("/proxy-byte-by-byte", |w| {
+            write_byte_by_byte(w, b"HTTP/1.1 200 OK\r\nVia: 1.1 proxy-byte-by-byte\r\n\r\n")?;
+            w.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+        });
+
+        let proxy = Proxy::builder(ProxyProtocol::Http)
+            .host("proxy-byte-by-byte")
+            .port(1234)
+            .force_tunnel(true)
+            .build()
+            .unwrap();
+
+        let agent = Agent::config_builder()
+            .proxy(Some(proxy))
+            .build()
+            .new_agent();
+
+        let mut res = agent.get("http://httpbin.org/get").call().unwrap();
+        assert_eq!(res.body_mut().read_to_string().unwrap(), "ok");
+    }
+
+    #[test]
+    #[cfg(feature = "_test")]
+    fn http_forward_proxy() {
+        use crate::transport::set_handler_cb;
+
+        init_test_log();
+
+        let target = "http://example.test:8080/get?q=1";
+        set_handler_cb("forward-proxy.test", 200, &[], b"forwarded", move |req| {
+            assert_eq!(req.method(), http::Method::GET);
+            assert_eq!(req.uri(), target);
+        });
+
+        let proxy = Proxy::new("http://forward-proxy.test:1234").unwrap();
+        let agent = Agent::config_builder()
+            .proxy(Some(proxy))
+            .build()
+            .new_agent();
+
+        let mut res = agent.get(target).call().unwrap();
+        assert_eq!(res.body_mut().read_to_string().unwrap(), "forwarded");
+    }
+
+    #[test]
+    #[cfg(feature = "_test")]
+    fn http_forward_proxy_uses_request_user_agent() {
+        use crate::transport::set_handler_cb;
+
+        set_handler_cb("forward-ua.test", 200, &[], &[], |req| {
+            assert_eq!(req.method(), http::Method::GET);
+            assert_eq!(req.headers()["user-agent"], "request-level");
+        });
+
+        let proxy = Proxy::new("http://forward-ua.test:1234").unwrap();
+        let agent = Agent::config_builder()
+            .proxy(Some(proxy))
+            .user_agent("invalid\nvalue")
+            .build()
+            .new_agent();
+
+        agent
+            .get("http://example.test/get")
+            .header("User-Agent", "request-level")
+            .call()
+            .unwrap();
+    }
+
+    #[test]
+    #[cfg(feature = "_test")]
     fn http_connect_proxy() {
         init_test_log();
 
-        let proxy = Proxy::new("http://my_proxy:1234/connect-proxy").unwrap();
+        let proxy = Proxy::builder(ProxyProtocol::Http)
+            .host("connect-proxy")
+            .port(1234)
+            .force_tunnel(true)
+            .build()
+            .unwrap();
 
         let agent = Agent::config_builder()
             .proxy(Some(proxy))
@@ -1301,7 +1479,42 @@ pub(crate) mod test {
     }
 
     #[test]
-    #[cfg(all(feature = "_test", feature = "_ring"))]
+    #[cfg(feature = "_test")]
+    fn http_connect_proxy_rejects_invalid_user_agent() {
+        init_test_log();
+
+        let proxy = Proxy::builder(ProxyProtocol::Http)
+            .host("connect-proxy")
+            .port(1234)
+            .force_tunnel(true)
+            .build()
+            .unwrap();
+
+        for user_agent in [
+            "bad\r\nX-Injected: 1",
+            "bad\r\n\r\nGET http://other.test/ HTTP/1.1\r\nX-Rest: ",
+            "bad\nX-Injected: 1",
+        ] {
+            let agent = Agent::config_builder()
+                .proxy(Some(proxy.clone()))
+                .user_agent(user_agent)
+                .build()
+                .new_agent();
+
+            // With a user-agent header on the request, the configured
+            // value is only used for the CONNECT request to the proxy.
+            let err = agent
+                .get("http://httpbin.org/get")
+                .header("user-agent", "request-level")
+                .call()
+                .unwrap_err();
+
+            assert!(matches!(err, Error::Http(_)), "{:?}", err);
+        }
+    }
+
+    #[test]
+    #[cfg(all(feature = "_test", feature = "_aws-lc-rs"))]
     fn https_connect_proxy_to_https_target() {
         init_test_log();
 

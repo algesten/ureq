@@ -263,6 +263,13 @@ impl NextTimeout {
         self
     }
 
+    pub(crate) fn remaining_at(mut self, started: Instant, now: Instant) -> Self {
+        if let Duration::Exact(limit) = self.after {
+            self.after = Duration::Exact(limit.saturating_sub(*now.duration_since(started)));
+        }
+        self
+    }
+
     pub(crate) fn check(self) -> Result<Self, crate::Error> {
         if self.after.is_zero() {
             Err(crate::Error::Timeout(self.reason))
@@ -363,6 +370,33 @@ mod test {
             NextTimeout {
                 after: Duration::NotHappening,
                 reason: Timeout::Global,
+                ..NextTimeout::default()
+            }
+        );
+    }
+
+    #[test]
+    fn unrepresentable_deadline_never_happens() {
+        let (timings, _) = with_clock(Timeouts {
+            global: Some(StdDuration::MAX),
+            ..Timeouts::default()
+        });
+        assert_eq!(
+            timings.next_timeout(Timeout::Resolve),
+            NextTimeout::default()
+        );
+
+        // A shorter timeout still applies.
+        let (timings, _) = with_clock(Timeouts {
+            global: Some(StdDuration::MAX),
+            per_call: Some(StdDuration::from_secs(10)),
+            ..Timeouts::default()
+        });
+        assert_eq!(
+            timings.next_timeout(Timeout::Resolve),
+            NextTimeout {
+                after: Duration::from_secs(10),
+                reason: Timeout::PerCall,
                 ..NextTimeout::default()
             }
         );

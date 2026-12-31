@@ -6,6 +6,21 @@ use crate::util::ConsumeBuf;
 
 const MAX_OUTPUT: usize = 4096;
 
+/// Least input to decode at a time, unless the body has ended.
+///
+/// `read()` must not return 0 before the end of the body, so what we decode has to give
+/// some output. These give none:
+///
+/// * A byte order mark. At most 3 bytes (UTF-8).
+/// * The start of a character, when its last byte comes in the next read. At most 3
+///   bytes, since the longest character is 4.
+/// * An ISO-2022-JP escape sequence. 3 bytes, and followed by at most 2 more: half a
+///   character, or the start of another escape sequence.
+///
+/// The longest is a byte order mark and the start of a character, 3 + 3 = 6 bytes.
+/// With one more byte there is always output.
+const MIN_INPUT: usize = 7;
+
 /// Charset transcoder
 pub(crate) struct CharCodec<R> {
     reader: R,
@@ -42,8 +57,12 @@ impl<R: io::Read> io::Read for CharCodec<R> {
             return Ok(0);
         }
 
-        // Ensure we have at least 4 bytes of input to decode, or we've reached EOF
-        while self.input_buf.unconsumed().len() < 4 && !self.reached_end {
+        // Hand out what is already decoded before decoding more. Otherwise small reads
+        // add to output_buf faster than they take from it, and it grows without bound.
+        let output_drained = self.output_buf.unconsumed().is_empty();
+
+        // Ensure we have enough bytes of input to decode, or we've reached EOF
+        while output_drained && self.input_buf.unconsumed().len() < MIN_INPUT && !self.reached_end {
             let free = self.input_buf.free_mut();
             let n = self.reader.read(free)?;
             if n == 0 {
@@ -56,12 +75,8 @@ impl<R: io::Read> io::Read for CharCodec<R> {
 
         let input = self.input_buf.unconsumed();
 
-        if self.output_buf.free_mut().len() < 4 {
-            self.output_buf.add_space(1024);
-        }
-        let output = self.output_buf.free_mut();
-
-        if let Some(dec) = &mut self.dec {
+        if let Some(dec) = self.dec.as_mut().filter(|_| output_drained) {
+            let output = self.output_buf.free_mut();
             let (_, input_used, output_used, _had_errors) =
                 dec.decode_to_utf8(input, output, self.reached_end);
 
@@ -279,5 +294,89 @@ mod test {
 
         let output = String::from_utf8(result).unwrap();
         assert_eq!(output, input);
+    }
+
+    #[test]
+    fn iso_2022_jp_escape_and_half_character() {
+        // ESC $ B switches to two byte characters, ESC ( B back to ASCII.
+        let parts = [&b""[..], b"\x1b$B\x46", b"\x7c\x1b(B"];
+        assert_eq!(read_parts("iso-2022-jp", parts), "日");
+    }
+
+    #[test]
+    fn iso_2022_jp_escape_and_half_character_after_text() {
+        let parts = [&b"hello from japan "[..], b"\x1b$B\x46", b"\x7c\x1b(B"];
+        assert_eq!(read_parts("iso-2022-jp", parts), "hello from japan 日");
+    }
+
+    #[test]
+    fn iso_2022_jp_escape_and_incomplete_escape() {
+        // Two escape sequences in a row is an error, hence the replacement character.
+        let parts = [&b""[..], b"\x1b$B\x1b(", b"BA"];
+        assert_eq!(read_parts("iso-2022-jp", parts), "\u{fffd}A");
+    }
+
+    #[test]
+    fn utf_16le_bom_and_half_surrogate_pair() {
+        let parts = [&b""[..], b"\xff\xfe\x3d\xd8", b"\x00\xde"];
+        assert_eq!(read_parts("utf-16le", parts), "😀");
+    }
+
+    #[test]
+    fn utf_16le_bom_and_surrogate_pair_last_byte_in_next_read() {
+        let parts = [&b""[..], b"\xff\xfe\x3d\xd8\x00", b"\xde"];
+        assert_eq!(read_parts("utf-16le", parts), "😀");
+    }
+
+    #[test]
+    fn utf_16be_bom_and_surrogate_pair_last_byte_in_next_read() {
+        let parts = [&b""[..], b"\xfe\xff\xd8\x3d\xde", b"\x00"];
+        assert_eq!(read_parts("utf-16be", parts), "😀");
+    }
+
+    #[test]
+    fn utf_8_bom_and_first_byte_of_character() {
+        // A byte order mark overrides the declared charset.
+        let parts = [&b""[..], b"\xef\xbb\xbf\xe6", b"\x97\xa5"];
+        assert_eq!(read_parts("shift_jis", parts), "日");
+    }
+
+    #[test]
+    fn utf_8_bom_and_character_last_byte_in_next_read() {
+        // The longest input without output, 6 bytes.
+        let parts = [&b""[..], b"\xef\xbb\xbf\xf0\x9f\x98", b"\x80"];
+        assert_eq!(read_parts("shift_jis", parts), "😀");
+    }
+
+    #[test]
+    fn small_reads_keep_output_bounded() {
+        // é is one byte in windows-1252 and two in UTF-8.
+        let input = [0xE9_u8].repeat(1024 * 1024);
+        let mut codec = CharCodec::new(&input[..], encoding_rs::WINDOWS_1252, encoding_rs::UTF_8);
+
+        let mut output = Vec::new();
+        let mut buf = [0; 1];
+        loop {
+            let n = codec.read(&mut buf).unwrap();
+            assert!(codec.output_buf.unconsumed().len() <= MAX_OUTPUT);
+            if n == 0 {
+                break;
+            }
+            output.push(buf[0]);
+        }
+
+        assert_eq!(output, "é".repeat(1024 * 1024).as_bytes());
+    }
+
+    // Each part is a separate read. The second part decodes to no output, which must
+    // not be mistaken for the end of the body.
+    fn read_parts(charset: &str, parts: [&'static [u8]; 3]) -> String {
+        let [a, b, c] = parts;
+        crate::Body::builder()
+            .mime_type("text/plain")
+            .charset(charset)
+            .reader(a.chain(b).chain(c))
+            .read_to_string()
+            .unwrap()
     }
 }

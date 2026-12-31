@@ -18,7 +18,7 @@ use crate::response::{RedirectHistory, ResponseUri};
 use crate::timings::{CallTimings, CurrentTime};
 use crate::transport::ConnectionDetails;
 use crate::transport::time::{Duration, Instant};
-use crate::util::{DebugRequest, DebugResponse, DebugUri, HeaderMapExt, UriExt};
+use crate::util::{DebugRequest, DebugResponse, DebugUri, HeadScan, HeaderMapExt, UriExt};
 use crate::{Agent, Body, Error, SendBody, Timeout};
 
 type Call<T> = ureq_proto::client::Call<T>;
@@ -55,6 +55,8 @@ pub(crate) fn run(
         .unwrap_or(current_time);
     let mut timings = CallTimings::new(timeouts, current_time).with_io_timeouts(&config);
 
+    // Keep proxy credentials outside the request that ureq-proto carries across redirects.
+    let proxy_authorization = take_forward_proxy_authorization(&mut request, &config);
     let mut call = Call::new(request)?;
 
     if force_send_body {
@@ -72,6 +74,8 @@ pub(crate) fn run(
         if timed_out {
             return Err(Error::Timeout(Timeout::Global));
         }
+
+        prepare_proxy_request(&mut call, &config, &proxy_authorization)?;
 
         match call_run(
             agent,
@@ -138,6 +142,49 @@ pub(crate) fn run(
     Ok(response)
 }
 
+fn take_forward_proxy_authorization(
+    request: &mut Request<()>,
+    config: &Config,
+) -> Vec<HeaderValue> {
+    let can_forward = config
+        .proxy()
+        .is_some_and(|proxy| proxy.protocol().is_connect() && !proxy.force_tunnel());
+    if !can_forward {
+        return Vec::new();
+    }
+
+    match request.headers_mut().entry(header::PROXY_AUTHORIZATION) {
+        header::Entry::Occupied(entry) => entry.remove_entry_mult().1.collect(),
+        header::Entry::Vacant(_) => Vec::new(),
+    }
+}
+
+fn prepare_proxy_request(
+    call: &mut Call<Prepare>,
+    config: &Config,
+    proxy_authorization: &[HeaderValue],
+) -> Result<(), Error> {
+    let forward_proxy = config.forward_proxy(call.uri());
+    call.absolute_form(forward_proxy.is_some());
+    let Some(proxy) = forward_proxy else {
+        return Ok(());
+    };
+
+    if !proxy_authorization.is_empty() {
+        for value in proxy_authorization {
+            call.header(header::PROXY_AUTHORIZATION, value.clone())?;
+        }
+        return Ok(());
+    }
+
+    if let Some(auth) = proxy.basic_auth_value() {
+        // Base64 and the "Basic " prefix are valid header value bytes.
+        let value = HeaderValue::from_str(&auth).unwrap();
+        call.header(header::PROXY_AUTHORIZATION, value)?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn call_run(
     agent: &Agent,
@@ -153,13 +200,15 @@ fn call_run(
     debug!("{} {:?}", call.method(), DebugUri(call.uri()));
 
     if config.https_only() && uri.scheme() != Some(&Scheme::HTTPS) {
-        return Err(Error::RequireHttpsOnly(uri.to_string()));
+        return Err(Error::RequireHttpsOnly(format!("{:?}", DebugUri(&uri))));
     }
 
     add_headers(&mut call, agent, config, body, &uri)?;
 
     let mut connection = connect(agent, config, request_level, &uri, timings)?;
 
+    let is_head = call.method() == Method::HEAD;
+    let is_connect = call.method() == Method::CONNECT;
     let mut call = call.proceed();
 
     if log_enabled!(log::Level::Debug) {
@@ -192,6 +241,13 @@ fn call_run(
         timings,
         is_following_redirects,
     )?;
+
+    // HEAD and 304 can describe the transfer coding of a hypothetical GET.
+    // A successful CONNECT switches to a tunnel (RFC 9112 section 6.3).
+    let tunnel = is_connect && response.status().is_success();
+    if !is_head && !tunnel && response.status() != http::StatusCode::NOT_MODIFIED {
+        check_transfer_encoding(&response)?;
+    }
 
     debug!("{:?}", DebugResponse(&response));
 
@@ -288,14 +344,19 @@ fn add_headers(
     let has_header_accept_enc = headers.has_accept_encoding();
     let has_header_ua = headers.has_user_agent();
     let has_header_accept = headers.has_accept();
+    #[cfg(feature = "cookies")]
+    let has_header_cookie = headers.contains_key(header::COOKIE);
 
     #[cfg(not(feature = "cookies"))]
     {
         let _ = agent;
         let _ = uri;
     }
+    // A Cookie header set on the request takes precedence over the jar. There must
+    // not be more than one (RFC 6265 5.4), and the jar's would be written first.
+    // The user's header is removed on redirect, after which the jar is used.
     #[cfg(feature = "cookies")]
-    {
+    if !has_header_cookie {
         let value = agent.jar.get_request_cookies(uri);
         if !value.is_empty() {
             let value = HeaderValue::from_str(&value)
@@ -379,7 +440,10 @@ fn connect(
 
     // For most proxy configs, the proxy itself should resolve the host name we are connecting to.
     // However for SOCKS4, we must do it and pass the resolved IP to the proxy.
-    let is_proxy_local_resolve = config.proxy().map(|p| p.resolve_target()).unwrap_or(false);
+    // A request forwarded to an HTTP proxy names its target in the request line, so the
+    // resolved address would go unused.
+    let is_proxy_local_resolve = config.proxy().map(|p| p.resolve_target()).unwrap_or(false)
+        && config.forward_proxy(uri).is_none();
 
     // Tells if this host matches NO_PROXY
     let is_no_proxy = config.proxy().map(|p| p.is_no_proxy(uri)).unwrap_or(false);
@@ -462,16 +526,22 @@ fn await_100(
         }
 
         match connection.maybe_await_input(timeout) {
-            Ok(_) => {
+            Ok(made_progress) => {
                 let input = connection.buffers().input();
                 if input.is_empty() {
                     return Err(Error::disconnected("await_100 empty input"));
                 }
 
                 let amount = call.try_read_100(input)?;
+
+                // Also report 0 consumed. Without that the buffers consider the
+                // input usable and we never wait for the rest from the transport.
+                connection.consume_input(amount);
+
                 if amount > 0 {
-                    connection.consume_input(amount);
                     break;
+                } else if !made_progress && call.can_keep_await_100() {
+                    return Err(Error::disconnected("await_100 made no progress"));
                 }
             }
             Err(Error::Timeout(Timeout::Await100)) => {
@@ -516,6 +586,16 @@ fn send_body(
             // This optimizes away a memcopy if we were to go via call.write().
             let output_used = body.read(output)?;
 
+            // We only get here with more of the content-length left to send. Without
+            // this check, a body that ends early would keep us in this loop forever.
+            if output_used == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "request body is shorter than content-length",
+                )
+                .into());
+            }
+
             // Size checking is still in the call.
             call.consume_direct_write(output_used)?;
 
@@ -548,9 +628,18 @@ fn recv_response(
     timings: &mut CallTimings,
     is_following_redirects: bool,
 ) -> Result<(Response<()>, RecvResponseResult), Error> {
+    // Await100 leaves a response that isn't 100-continue unconsumed in the input.
+    // Parse what is already buffered before waiting for more from the transport.
+    let mut head_scan = HeadScan::default();
+    let mut try_buffered_input = !connection.buffers().input().is_empty();
+
     let response = loop {
-        let timeout = timings.next_timeout(Timeout::RecvResponse);
-        let made_progress = connection.maybe_await_input(timeout)?;
+        let made_progress = if mem::take(&mut try_buffered_input) {
+            true
+        } else {
+            let timeout = timings.next_timeout(Timeout::RecvResponse);
+            connection.maybe_await_input(timeout)?
+        };
 
         let input = connection.buffers().input();
 
@@ -568,7 +657,13 @@ fn recv_response(
         // 302 responses.
         let allow_partial_redirect = !cookies_enabled && is_following_redirects;
 
-        let (amount, maybe_response) = call.try_response(input, allow_partial_redirect)?;
+        // try_response() parses the input from the start every time. Only do that
+        // when there is something new to find, or this is the last chance.
+        let (amount, maybe_response) = if head_scan.should_parse(input) || !made_progress {
+            call.try_response(input, allow_partial_redirect)?
+        } else {
+            (0, None)
+        };
 
         let check_size = if maybe_response.is_some() {
             // We got a parsed response, ensure the size is within
@@ -589,6 +684,11 @@ fn recv_response(
 
         connection.consume_input(amount);
 
+        if amount > 0 {
+            // An interim 1xx response was consumed. The next head starts here.
+            head_scan = HeadScan::default();
+        }
+
         if let Some(response) = maybe_response {
             assert!(call.can_proceed());
             break response;
@@ -599,6 +699,30 @@ fn recv_response(
 
     timings.record_time(Timeout::RecvResponse);
     Ok((response, call.proceed().unwrap()))
+}
+
+fn check_transfer_encoding(response: &Response<()>) -> Result<(), Error> {
+    let headers = response.headers();
+    if !headers.contains_key(header::TRANSFER_ENCODING) {
+        return Ok(());
+    }
+
+    // ureq-proto dechunks the body but leaves other transfer codings in place.
+    // Our compression decoders only handle Content-Encoding.
+    let mut codings = headers
+        .get_all(header::TRANSFER_ENCODING)
+        .iter()
+        .flat_map(|v| v.as_bytes().split(|&b| b == b','))
+        .map(|v| v.trim_ascii())
+        .filter(|v| !v.is_empty());
+    let chunked = codings
+        .next()
+        .is_some_and(|v| v.eq_ignore_ascii_case(b"chunked"));
+    if response.version() == http::Version::HTTP_11 && chunked && codings.next().is_none() {
+        return Ok(());
+    }
+
+    Err(ureq_proto::Error::BadHeader("unsupported response transfer-encoding".into()).into())
 }
 
 fn handle_redirect(mut call: Call<Redirect>, config: &Config) -> Result<Call<Prepare>, Error> {
@@ -645,16 +769,7 @@ impl BodyHandler {
         };
 
         loop {
-            let body_fulfilled = match call.body_mode() {
-                BodyMode::NoBody => unreachable!("must be a BodyMode for BodyHandler"),
-                // These modes are fulfilled by either reaching the content-length or
-                // receiving an end chunk delimiter.
-                BodyMode::LengthDelimited(_) | BodyMode::Chunked => call.can_proceed(),
-                // This mode can only end once remote closes
-                BodyMode::CloseDelimited => false,
-            };
-
-            if body_fulfilled {
+            if Self::body_fulfilled(call) {
                 self.ended()?;
                 return Ok(0);
             }
@@ -668,6 +783,11 @@ impl BodyHandler {
                 connection.consume_input(input_used);
 
                 if output_used > 0 {
+                    // A reader that stops at the Content-Length never reads the end of
+                    // the body, so the connection is released with the last bytes.
+                    if Self::body_fulfilled(call) {
+                        self.ended()?;
+                    }
                     return Ok(output_used);
                 }
 
@@ -706,6 +826,9 @@ impl BodyHandler {
             connection.consume_input(input_used);
 
             if output_used > 0 {
+                if Self::body_fulfilled(call) {
+                    self.ended()?;
+                }
                 return Ok(output_used);
             } else if input_ended {
                 self.ended()?;
@@ -719,6 +842,17 @@ impl BodyHandler {
                 // This is an error case we don't want to see.
                 return Err(Error::BodyStalled);
             }
+        }
+    }
+
+    fn body_fulfilled(call: &Call<RecvBody>) -> bool {
+        match call.body_mode() {
+            BodyMode::NoBody => unreachable!("must be a BodyMode for BodyHandler"),
+            // These modes are fulfilled by either reaching the content-length or
+            // receiving an end chunk delimiter.
+            BodyMode::LengthDelimited(_) | BodyMode::Chunked => call.can_proceed(),
+            // This mode can only end once remote closes
+            BodyMode::CloseDelimited => false,
         }
     }
 

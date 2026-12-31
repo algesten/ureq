@@ -24,7 +24,8 @@ pub(crate) mod native_tls;
 pub enum TlsProvider {
     /// [Rustls](https://crates.io/crates/rustls) with the
     /// [process-wide default cryptographic backend](https://docs.rs/rustls/latest/rustls/crypto/struct.CryptoProvider.html#method.install_default),
-    /// or [Ring](https://crates.io/crates/ring) if no process-wide default is set.
+    /// or [AWS-LC](https://crates.io/crates/aws-lc-rs) when the `rustls` feature is enabled
+    /// and no process-wide default is set.
     ///
     /// Requires the feature flag **rustls**.
     ///
@@ -56,10 +57,12 @@ impl TlsProvider {
         }
     }
 
-    pub(crate) fn feature_name(&self) -> &'static str {
+    pub(crate) fn feature_missing(&self) -> &'static str {
         match self {
-            TlsProvider::Rustls => "rustls",
-            TlsProvider::NativeTls => "native-tls",
+            TlsProvider::Rustls => "uri scheme is https, provider Rustls requires feature: rustls",
+            TlsProvider::NativeTls => {
+                "uri scheme is https, provider NativeTls requires feature: native-tls"
+            }
         }
     }
 }
@@ -210,6 +213,11 @@ impl TlsConfigBuilder {
     /// Client certificate chain with corresponding private key.
     ///
     /// Defaults to `None`.
+    ///
+    /// An HTTPS redirect target can request this certificate, including on another
+    /// origin. This matches [curl with `--cert`](https://curl.se/docs/manpage.html#-E).
+    /// An HTTPS proxy can also request this certificate during the TLS handshake
+    /// with the proxy, whether forwarding requests or establishing a CONNECT tunnel.
     pub fn client_cert(mut self, v: Option<ClientCert>) -> Self {
         self.config.client_cert = v;
         self
@@ -259,17 +267,20 @@ impl TlsConfigBuilder {
     ///
     /// This requires either feature **rustls** or **rustls-no-provider**, you probably
     /// want the latter when configuring an explicit crypto provider since
-    /// **rustls** compiles with `ring`, while **rustls-no-provider** does not.
+    /// **rustls** bundles `aws-lc-rs`.
     ///
     /// # Example
     ///
     /// This example uses `aws-lc-rs` for the [`Agent`][crate::Agent]. The following
-    /// depdendencies would compile ureq without `ring` and only aws-lc-rs.
+    /// dependencies enable `aws-lc-rs` and the bundled root certificates.
     ///
     /// * `Cargo.toml`
     ///
     /// ```text
-    /// ureq = { version = "3", default-features = false, features = ["rustls-no-provider"] }
+    /// ureq = { version = "3", default-features = false, features = [
+    ///     "rustls-no-provider",
+    ///     "rustls-webpki-roots",
+    /// ] }
     /// rustls = { version = "0.23", features = ["aws-lc-rs"] }
     /// ```
     ///
@@ -344,7 +355,8 @@ pub enum RootCerts {
     /// * For **native-tls**, this uses the roots that native-tls loads by default.
     PlatformVerifier,
 
-    /// Use Mozilla's root certificates instead of the platform.
+    /// Use Mozilla's root certificates instead of the platform. With native-tls,
+    /// this omits name constraints supplied separately from the certificates.
     ///
     /// This is useful when you can't trust the system roots, such as in
     /// environments where TLS is intercepted and decrypted by a proxy (MITM attack).

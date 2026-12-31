@@ -12,6 +12,7 @@
 //! Please provide API feedback in this issue: [issue-1128](https://github.com/algesten/ureq/issues/1128).
 //!
 use mime_guess::Mime;
+use percent_encoding::percent_encode_byte;
 use ureq_proto::http::{self, HeaderValue};
 
 use crate::{AsSendBody, Error, SendBody, util::private::Private};
@@ -20,6 +21,9 @@ use std::path::Path;
 
 const BOUNDARY_PREFIX: &str = "----formdata-ureq-";
 const BOUNDARY_SUFFIX_LEN: usize = 16;
+
+// WHATWG multipart names and filenames preserve all other bytes, including UTF-8.
+const PARAM_ESCAPES: &[u8] = b"\"\r\n";
 
 /// A multipart/form-data request.
 ///
@@ -286,7 +290,7 @@ impl<'a> AsSendBody for Form<'a> {
     fn as_body(&mut self) -> SendBody {
         use crate::send_body::BodyInner;
 
-        let size = self.calculate_size();
+        let size = self.content_length();
         let content_type = format!("multipart/form-data; boundary={}", self.boundary());
         let body: SendBody = (size, BodyInner::Reader(self)).into();
         body.with_content_type(HeaderValue::from_str(&content_type).unwrap())
@@ -333,9 +337,33 @@ impl Default for ReadState {
 }
 
 impl<'a> Form<'a> {
-    /// Calculate the total size of the multipart body if all parts have known sizes.
-    /// Returns None if any part has an unknown size.
-    fn calculate_size(&self) -> Option<u64> {
+    /// Returns the total encoded length of the form in bytes, including boundaries and part headers.
+    ///
+    /// The total includes any bytes already consumed through [`std::io::Read`].
+    /// Returns `None` if any part has an unknown size.
+    ///
+    /// # Example
+    ///
+    /// Set a title-case `Content-Length` header before sending the form.
+    ///
+    /// ```no_run
+    /// # fn main() -> Result<(), ureq::Error> {
+    /// use ureq::unversioned::multipart::Form;
+    ///
+    /// let form = Form::new().file("upload", "path/to/file.txt")?;
+    /// let mut request = ureq::post("https://example.com/upload");
+    /// if let Some(length) = form.content_length() {
+    ///     request = request.header_raw("Content-Length", length.to_string().as_bytes());
+    /// }
+    /// request.send(form)?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn content_length(&self) -> Option<u64> {
+        if self.parts.is_empty() {
+            return Some(0);
+        }
+
         let mut total_size: u64 = 0;
 
         for (idx, (name, part)) in self.parts.iter().enumerate() {
@@ -351,12 +379,12 @@ impl<'a> Form<'a> {
             let mut header_size = 0;
             // Content-Disposition: form-data; name="..."
             header_size += b"Content-Disposition: form-data; name=\"".len();
-            header_size += name.len();
+            header_size += Self::escaped_param_len(name);
             header_size += b"\"".len();
 
             if let Some(ref filename) = part.meta.file_name {
                 header_size += b"; filename=\"".len();
-                header_size += filename.len();
+                header_size += Self::escaped_param_len(filename);
                 header_size += b"\"".len();
             }
             header_size += 2; // \r\n
@@ -396,6 +424,11 @@ impl<'a> Form<'a> {
         Some(total_size)
     }
 
+    fn escaped_param_len(s: &str) -> usize {
+        let escapes = s.bytes().filter(|b| PARAM_ESCAPES.contains(b)).count();
+        s.len() + 2 * escapes
+    }
+
     /// Fill buffer with boundary string
     fn fill_boundary_buffer(&mut self) -> io::Result<()> {
         self.state.buffer.clear();
@@ -424,12 +457,12 @@ impl<'a> Form<'a> {
         self.state
             .buffer
             .extend_from_slice(b"Content-Disposition: form-data; name=\"");
-        self.state.buffer.extend_from_slice(name.as_bytes());
+        Self::write_escaped_param(&mut self.state.buffer, name);
         self.state.buffer.extend_from_slice(b"\"");
 
         if let Some(ref filename) = part.meta.file_name {
             self.state.buffer.extend_from_slice(b"; filename=\"");
-            self.state.buffer.extend_from_slice(filename.as_bytes());
+            Self::write_escaped_param(&mut self.state.buffer, filename);
             self.state.buffer.extend_from_slice(b"\"");
         }
 
@@ -458,6 +491,20 @@ impl<'a> Form<'a> {
         self.state.buffer.extend_from_slice(b"\r\n");
 
         Ok(())
+    }
+
+    fn write_escaped_param(buf: &mut Vec<u8>, s: &str) {
+        let bytes = s.as_bytes();
+        let mut start = 0;
+        for (i, &b) in bytes.iter().enumerate() {
+            if !PARAM_ESCAPES.contains(&b) {
+                continue;
+            }
+            buf.extend_from_slice(&bytes[start..i]);
+            buf.extend_from_slice(percent_encode_byte(b).as_bytes());
+            start = i + 1;
+        }
+        buf.extend_from_slice(&bytes[start..]);
     }
 
     /// Fill buffer with final boundary
@@ -596,6 +643,7 @@ mod tests {
     #[test]
     fn test_form_read_empty() {
         let form = Form::new();
+        assert_eq!(form.content_length(), Some(0));
         let mut result = Vec::new();
         let mut form = form;
         form.read_to_end(&mut result).unwrap();
@@ -665,7 +713,7 @@ mod tests {
             .text("field2", "value2");
 
         // Calculate expected size
-        let size = form.calculate_size();
+        let size = form.content_length();
         assert!(size.is_some(), "Size should be calculable for text fields");
 
         // Read the actual data
@@ -690,7 +738,7 @@ mod tests {
         let form = Form::new().part("file", Part::reader(&mut data));
 
         // Should not be able to calculate size for readers without known size
-        let size = form.calculate_size();
+        let size = form.content_length();
         assert!(
             size.is_none(),
             "Size should be None for readers without known size"
@@ -717,5 +765,44 @@ mod tests {
         let ct_str = ct.to_str().unwrap();
         assert!(ct_str.starts_with("multipart/form-data; boundary="));
         assert!(ct_str.contains(form.boundary()));
+    }
+
+    #[test]
+    fn test_form_escapes_content_disposition_params() {
+        let mut form = Form::new()
+            .part(
+                "field\"a\r\nb",
+                Part::text("hello").file_name("report \"final\"\r\nX-Injected: 1.txt"),
+            )
+            .part("utf8", Part::text("body").file_name("café \"menu\".txt"));
+
+        let expected_len = form.content_length();
+        let mut result = Vec::new();
+        form.read_to_end(&mut result).unwrap();
+
+        assert_eq!(expected_len, Some(result.len() as u64));
+
+        let output = String::from_utf8(result).unwrap();
+        let expected_part1 = concat!(
+            "Content-Disposition: form-data; ",
+            "name=\"field%22a%0D%0Ab\"; ",
+            "filename=\"report %22final%22%0D%0AX-Injected: 1.txt\"\r\n",
+        );
+        assert!(
+            output.contains(expected_part1),
+            "unexpected output: {output}"
+        );
+        assert!(
+            !output.contains("\r\nX-Injected:"),
+            "header injection was not prevented: {output}"
+        );
+        let expected_part2 = concat!(
+            "Content-Disposition: form-data; ",
+            "name=\"utf8\"; filename=\"café %22menu%22.txt\"\r\n",
+        );
+        assert!(
+            output.contains(expected_part2),
+            "unexpected utf8 output: {output}"
+        );
     }
 }
