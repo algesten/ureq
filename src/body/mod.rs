@@ -55,6 +55,14 @@ const JSON_BUFFER_DIVISOR: u64 = 3;
 /// # Ok::<_, ureq::Error>(())
 /// ```
 ///
+/// Note the asymmetry: `with_config()` on its own does **not** keep the 10MB
+/// limit. A [`BodyWithConfig`] starts unlimited, so call `.limit(...)`
+/// whenever you read through that API into memory, even to re-apply a
+/// comparable cap. The 10MB default belongs to the convenience methods on
+/// this type (`read_to_string()`, `read_to_vec()`, `read_json()`); the
+/// reader methods (`as_reader()`, `into_reader()`) are likewise unlimited
+/// by default.
+///
 /// # Body lengths
 ///
 /// HTTP/1.1 has two major modes of transfering body data. Either a `Content-Length`
@@ -408,6 +416,11 @@ impl Body {
     /// This borrows the body which gives easier use with [`http::Response::body_mut()`].
     /// To get a non-borrowed reader use [`Body::into_with_config()`].
     ///
+    /// Unlike the convenience read methods (for example [`Body::read_to_string()`],
+    /// which default to a 10MB limit), the returned [`BodyWithConfig`] starts
+    /// with no limit (`u64::MAX`). Call [`BodyWithConfig::limit()`] before
+    /// reading into memory if you want a finite cap.
+    ///
     /// # Example
     ///
     /// ```
@@ -465,8 +478,11 @@ impl Body {
 ///
 /// # Handling large responses
 ///
-/// The `BodyWithConfig` is the primary way to increase the default 10MB size limit
-/// when downloading large files to memory:
+/// The `BodyWithConfig` is the primary way to change the size limit from the
+/// 10MB default of the convenience methods on [`Body`] when downloading large
+/// files to memory. Entering this API drops that default entirely: reading
+/// without calling [`limit()`][BodyWithConfig::limit] is unlimited, so set a
+/// limit explicitly whenever the body is read into memory:
 ///
 /// ```
 /// // Download a 50MB file
@@ -777,11 +793,11 @@ fn split_content_type(content_type: &str) -> (Option<String>, Option<String>) {
 /// 6. The limit in the body method used to obtain the reader applies to the bytes
 ///    returned after all decoding and independently to gzip or Brotli input.
 ///
-/// Note: The reader is also limited by the [`Body::as_reader`] and
-/// [`Body::into_reader`] calls. If that limit is set very high, a malicious
-/// server might return enough bytes to exhaust available memory. If you're
-/// making requests to untrusted servers, you should use set that
-/// limit accordingly.
+/// Note: [`Body::as_reader`] and [`Body::into_reader`] go through
+/// `with_config()` and are unlimited by default. A malicious server might
+/// return enough bytes to exhaust available memory, so when making requests
+/// to untrusted servers, set a limit via `with_config().limit(...)` or
+/// `into_with_config().limit(...)` accordingly.
 ///
 /// # Example
 ///
