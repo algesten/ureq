@@ -8,6 +8,7 @@
   * Send the closing boundary for an empty multipart form #1277
   * Correct the multipart form documentation #1278
   * Reuse pooled connections without resolving the host name again #1227
+  * Clarify the size limit in Body::with_config #1280
 
 # 3.6.1
 
