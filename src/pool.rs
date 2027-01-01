@@ -502,10 +502,13 @@ mod config_pooling_tests {
     use crate::Agent;
     use crate::transport::LazyBuffers;
     use crate::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    #[derive(Debug)]
-    struct CountingConnector(Arc<AtomicUsize>);
+    #[derive(Debug, Default)]
+    struct CountingConnector {
+        count: AtomicUsize,
+        unsecured: Arc<AtomicBool>,
+    }
 
     impl Connector for CountingConnector {
         type Out = TestTransport;
@@ -515,9 +518,10 @@ mod config_pooling_tests {
             _: &ConnectionDetails,
             _: Option<()>,
         ) -> Result<Option<Self::Out>, Error> {
-            let id = self.0.fetch_add(1, Ordering::SeqCst) + 1;
+            let id = self.count.fetch_add(1, Ordering::SeqCst) + 1;
             Ok(Some(TestTransport {
                 id,
+                unsecured: self.unsecured.clone(),
                 buffers: LazyBuffers::new(1024, 1024),
             }))
         }
@@ -526,6 +530,7 @@ mod config_pooling_tests {
     #[derive(Debug)]
     struct TestTransport {
         id: usize,
+        unsecured: Arc<AtomicBool>,
         buffers: LazyBuffers,
     }
 
@@ -551,7 +556,7 @@ mod config_pooling_tests {
             true
         }
         fn is_tls(&self) -> bool {
-            true
+            !self.unsecured.load(Ordering::SeqCst)
         }
     }
 
@@ -575,7 +580,7 @@ mod config_pooling_tests {
         let resolves = Arc::new(AtomicUsize::new(0));
         let agent = Agent::with_parts(
             Agent::config_builder().proxy(None).build(),
-            CountingConnector(Arc::new(AtomicUsize::new(0))),
+            CountingConnector::default(),
             CountingResolver(resolves.clone()),
         );
 
@@ -587,10 +592,24 @@ mod config_pooling_tests {
         assert_eq!(resolves.load(Ordering::SeqCst), 1);
     }
 
+    #[test]
+    fn pooled_https_rechecks_transport_tls() {
+        let connector = CountingConnector::default();
+        let unsecured = connector.unsecured.clone();
+        let config = Agent::config_builder().proxy(None).build();
+        let agent = Agent::with_parts(config.clone(), connector, DefaultResolver::default());
+        assert_eq!(request(&agent, config), "1");
+
+        // A bespoke transport can remain open but no longer report TLS.
+        unsecured.store(true, Ordering::SeqCst);
+        let result = agent.get("https://127.0.0.1/").call();
+        assert!(matches!(result, Err(Error::TlsRequired)), "{result:?}");
+    }
+
     fn agent(config: Config) -> Agent {
         Agent::with_parts(
             config,
-            CountingConnector(Arc::new(AtomicUsize::new(0))),
+            CountingConnector::default(),
             DefaultResolver::default(),
         )
     }
