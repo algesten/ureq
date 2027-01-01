@@ -408,6 +408,9 @@ impl Body {
     /// This borrows the body which gives easier use with [`http::Response::body_mut()`].
     /// To get a non-borrowed reader use [`Body::into_with_config()`].
     ///
+    /// The 10 MB limit on convenience methods like [`Body::read_to_string()`]
+    /// does not apply here. Use [`BodyWithConfig::limit()`] to set a cap.
+    ///
     /// # Example
     ///
     /// ```
