@@ -361,7 +361,8 @@ impl<'a> Form<'a> {
     /// ```
     pub fn content_length(&self) -> Option<u64> {
         if self.parts.is_empty() {
-            return Some(0);
+            // Only the closing delimiter: "--{boundary}--\r\n"
+            return Some((2 + self.boundary.len() + 2 + 2) as u64);
         }
 
         let mut total_size: u64 = 0;
@@ -511,7 +512,12 @@ impl<'a> Form<'a> {
     fn fill_final_boundary_buffer(&mut self) -> io::Result<()> {
         self.state.buffer.clear();
 
-        self.state.buffer.extend_from_slice(b"\r\n--");
+        // A form without parts has no part body for the \r\n to terminate
+        if !self.parts.is_empty() {
+            self.state.buffer.extend_from_slice(b"\r\n");
+        }
+
+        self.state.buffer.extend_from_slice(b"--");
         self.state
             .buffer
             .extend_from_slice(self.boundary.as_bytes());
@@ -535,12 +541,9 @@ impl io::Read for Form<'_> {
             return Ok(0);
         }
 
-        // Handle empty form
-        if self.parts.is_empty() {
-            if self.state.phase != Phase::Done {
-                self.state.phase = Phase::Done;
-            }
-            return Ok(0);
+        // An empty form is just the closing delimiter
+        if self.parts.is_empty() && self.state.phase == Phase::PartBoundary {
+            self.state.phase = Phase::FinalBoundary;
         }
 
         let original_len = buf.len();
@@ -643,12 +646,15 @@ mod tests {
     #[test]
     fn test_form_read_empty() {
         let form = Form::new();
-        assert_eq!(form.content_length(), Some(0));
+        let size = form.content_length();
         let mut result = Vec::new();
         let mut form = form;
         form.read_to_end(&mut result).unwrap();
 
-        assert_eq!(result.len(), 0);
+        // Same as what fetch() sends for an empty FormData
+        let expected = format!("--{}--\r\n", form.boundary());
+        assert_eq!(result, expected.as_bytes());
+        assert_eq!(size, Some(expected.len() as u64));
     }
 
     #[test]
