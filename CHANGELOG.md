@@ -6,6 +6,7 @@
   * Bound charset decoder buffering when reading in small chunks #1273
   * Ignore proxy environment variables under CGI #1276
   * Send the closing boundary for an empty multipart form #1277
+  * Correct the multipart form documentation #1278
 
 # 3.6.1
 
