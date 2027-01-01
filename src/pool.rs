@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::{fmt, io, mem};
 
 use http::Uri;
@@ -27,28 +27,40 @@ impl ConnectionPool {
         }
     }
 
+    /// An idle connection for the uri and config, if the pool has one.
+    ///
+    /// It needs no resolved addresses, so it is tried before resolving.
+    pub fn get(
+        &self,
+        uri: &Uri,
+        config: &Config,
+        max_idle_age: Duration,
+        now: Instant,
+    ) -> Result<Option<Connection>, Error> {
+        let key = PoolKey::new(uri, config);
+
+        let conn = self.open_pool(now)?.get(&key, max_idle_age, now);
+        let Some(conn) = conn else {
+            return Ok(None);
+        };
+
+        if uri.scheme() == Some(&Scheme::HTTPS) && !conn.is_tls() {
+            return Err(Error::TlsRequired);
+        }
+
+        debug!("Use pooled: {:?}", key);
+        Ok(Some(conn))
+    }
+
+    /// A new connection, which goes back to the pool afterwards if `use_pool` is set.
     pub fn connect(
         &self,
         details: &ConnectionDetails,
-        max_idle_age: Duration,
         use_pool: bool,
     ) -> Result<Connection, Error> {
-        let key = PoolKey::from(details);
+        let key = PoolKey::new(details.uri, details.config);
 
-        let mut pool = self.pool.lock().unwrap();
-        if pool.closed {
-            let e = io::Error::new(io::ErrorKind::NotConnected, "Agent is shut down");
-            return Err(e.into());
-        }
-        pool.purge(details.now);
-
-        if use_pool {
-            if let Some(conn) = pool.get(&key, max_idle_age, details.now) {
-                debug!("Use pooled: {:?}", key);
-                return Ok(conn);
-            }
-        }
-        drop(pool);
+        drop(self.open_pool(details.now)?);
 
         let transport = self.run_connector(details)?;
 
@@ -66,6 +78,16 @@ impl ConnectionPool {
         };
 
         Ok(conn)
+    }
+
+    fn open_pool(&self, now: Instant) -> Result<MutexGuard<'_, Pool>, Error> {
+        let mut pool = self.pool.lock().unwrap();
+        if pool.closed {
+            let e = io::Error::new(io::ErrorKind::NotConnected, "Agent is shut down");
+            return Err(e.into());
+        }
+        pool.purge(now);
+        Ok(pool)
     }
 
     pub fn run_connector(&self, details: &ConnectionDetails) -> Result<Box<dyn Transport>, Error> {
@@ -226,6 +248,15 @@ impl Connection {
 struct PoolKey(Arc<PoolKeyInner>);
 
 impl PoolKey {
+    fn new(uri: &Uri, config: &Config) -> Self {
+        if let Some(proxy) = config.forward_proxy(uri) {
+            return PoolKey(Arc::new(PoolKeyInner::ForwardProxy(proxy.clone())));
+        }
+        // Keep the configured proxy in the key even when the target bypasses it.
+        // Custom connectors may use that configuration to choose a transport.
+        PoolKey::for_destination(uri, config.proxy())
+    }
+
     fn for_destination(uri: &Uri, proxy: Option<&Proxy>) -> Self {
         let inner = PoolKeyInner::Destination {
             scheme: uri.scheme().expect("uri with scheme").clone(),
@@ -379,17 +410,6 @@ impl fmt::Debug for PoolKey {
     }
 }
 
-impl<'a, 'b> From<&'a ConnectionDetails<'b>> for PoolKey {
-    fn from(details: &'a ConnectionDetails) -> Self {
-        if let Some(proxy) = details.config.forward_proxy(details.uri) {
-            return PoolKey(Arc::new(PoolKeyInner::ForwardProxy(proxy.clone())));
-        }
-        // Keep the configured proxy in the key even when the target bypasses it.
-        // Custom connectors may use that configuration to choose a transport.
-        PoolKey::for_destination(details.uri, details.config.proxy())
-    }
-}
-
 #[cfg(all(test, feature = "_test"))]
 mod test {
     use super::*;
@@ -486,11 +506,14 @@ mod config_pooling_tests {
     use super::*;
     use crate::Agent;
     use crate::transport::LazyBuffers;
-    use crate::unversioned::resolver::DefaultResolver;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use crate::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    #[derive(Debug)]
-    struct CountingConnector(Arc<AtomicUsize>);
+    #[derive(Debug, Default)]
+    struct CountingConnector {
+        count: AtomicUsize,
+        unsecured: Arc<AtomicBool>,
+    }
 
     impl Connector for CountingConnector {
         type Out = TestTransport;
@@ -500,9 +523,10 @@ mod config_pooling_tests {
             _: &ConnectionDetails,
             _: Option<()>,
         ) -> Result<Option<Self::Out>, Error> {
-            let id = self.0.fetch_add(1, Ordering::SeqCst) + 1;
+            let id = self.count.fetch_add(1, Ordering::SeqCst) + 1;
             Ok(Some(TestTransport {
                 id,
+                unsecured: self.unsecured.clone(),
                 buffers: LazyBuffers::new(1024, 1024),
             }))
         }
@@ -511,6 +535,7 @@ mod config_pooling_tests {
     #[derive(Debug)]
     struct TestTransport {
         id: usize,
+        unsecured: Arc<AtomicBool>,
         buffers: LazyBuffers,
     }
 
@@ -536,14 +561,60 @@ mod config_pooling_tests {
             true
         }
         fn is_tls(&self) -> bool {
-            true
+            !self.unsecured.load(Ordering::SeqCst)
         }
+    }
+
+    #[derive(Debug)]
+    struct CountingResolver(Arc<AtomicUsize>);
+
+    impl Resolver for CountingResolver {
+        fn resolve(
+            &self,
+            uri: &Uri,
+            config: &Config,
+            timeout: NextTimeout,
+        ) -> Result<ResolvedSocketAddrs, Error> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            DefaultResolver::default().resolve(uri, config, timeout)
+        }
+    }
+
+    #[test]
+    fn pooled_connection_is_not_resolved_again() {
+        let resolves = Arc::new(AtomicUsize::new(0));
+        let agent = Agent::with_parts(
+            Agent::config_builder().proxy(None).build(),
+            CountingConnector::default(),
+            CountingResolver(resolves.clone()),
+        );
+
+        for _ in 0..3 {
+            let mut res = agent.get("https://127.0.0.1/").call().unwrap();
+            assert_eq!(res.body_mut().read_to_string().unwrap(), "1");
+        }
+
+        assert_eq!(resolves.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn pooled_https_rechecks_transport_tls() {
+        let connector = CountingConnector::default();
+        let unsecured = connector.unsecured.clone();
+        let config = Agent::config_builder().proxy(None).build();
+        let agent = Agent::with_parts(config.clone(), connector, DefaultResolver::default());
+        assert_eq!(request(&agent, config), "1");
+
+        // A bespoke transport can remain open but no longer report TLS.
+        unsecured.store(true, Ordering::SeqCst);
+        let result = agent.get("https://127.0.0.1/").call();
+        assert!(matches!(result, Err(Error::TlsRequired)), "{result:?}");
     }
 
     fn agent(config: Config) -> Agent {
         Agent::with_parts(
             config,
-            CountingConnector(Arc::new(AtomicUsize::new(0))),
+            CountingConnector::default(),
             DefaultResolver::default(),
         )
     }
