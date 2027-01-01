@@ -27,16 +27,6 @@ impl ConnectionPool {
         }
     }
 
-    fn open_pool(&self, now: Instant) -> Result<MutexGuard<'_, Pool>, Error> {
-        let mut pool = self.pool.lock().unwrap();
-        if pool.closed {
-            let e = io::Error::new(io::ErrorKind::NotConnected, "Agent is shut down");
-            return Err(e.into());
-        }
-        pool.purge(now);
-        Ok(pool)
-    }
-
     /// An idle connection for the uri and config, if the pool has one.
     ///
     /// It needs no resolved addresses, so it is tried before resolving.
@@ -50,11 +40,16 @@ impl ConnectionPool {
         let key = PoolKey::new(uri, config);
 
         let conn = self.open_pool(now)?.get(&key, max_idle_age, now);
-        if conn.is_some() {
-            debug!("Use pooled: {:?}", key);
+        let Some(conn) = conn else {
+            return Ok(None);
+        };
+
+        if uri.scheme() == Some(&Scheme::HTTPS) && !conn.is_tls() {
+            return Err(Error::TlsRequired);
         }
 
-        Ok(conn)
+        debug!("Use pooled: {:?}", key);
+        Ok(Some(conn))
     }
 
     /// A new connection, which goes back to the pool afterwards if `use_pool` is set.
@@ -83,6 +78,16 @@ impl ConnectionPool {
         };
 
         Ok(conn)
+    }
+
+    fn open_pool(&self, now: Instant) -> Result<MutexGuard<'_, Pool>, Error> {
+        let mut pool = self.pool.lock().unwrap();
+        if pool.closed {
+            let e = io::Error::new(io::ErrorKind::NotConnected, "Agent is shut down");
+            return Err(e.into());
+        }
+        pool.purge(now);
+        Ok(pool)
     }
 
     pub fn run_connector(&self, details: &ConnectionDetails) -> Result<Box<dyn Transport>, Error> {
