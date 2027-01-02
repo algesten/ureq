@@ -318,6 +318,7 @@ impl<'a> fmt::Debug for DebugAuthority<'a> {
 }
 
 pub(crate) trait UriExt {
+    fn ensure_scheme_and_authority(&self) -> Result<(), Error>;
     fn ensure_valid_url(&self) -> Result<(), Error>;
 
     #[cfg(feature = "_url")]
@@ -328,17 +329,24 @@ pub(crate) trait UriExt {
 }
 
 impl UriExt for Uri {
-    fn ensure_valid_url(&self) -> Result<(), Error> {
-        let scheme = self
-            .scheme()
+    fn ensure_scheme_and_authority(&self) -> Result<(), Error> {
+        self.scheme()
             .ok_or_else(|| Error::BadUri(format!("{:?} is missing scheme", DebugUri(self))))?;
-
-        scheme
-            .default_port()
-            .ok_or_else(|| Error::BadUri(format!("unknown scheme: {}", scheme)))?;
 
         self.authority()
             .ok_or_else(|| Error::BadUri(format!("{} is missing host", self)))?;
+
+        Ok(())
+    }
+
+    fn ensure_valid_url(&self) -> Result<(), Error> {
+        self.ensure_scheme_and_authority()?;
+
+        // unwrap is ok because ensure_scheme_and_authority() checks it.
+        let scheme = self.scheme().unwrap();
+        scheme
+            .default_port()
+            .ok_or_else(|| Error::BadUri(format!("unknown scheme: {}", scheme)))?;
 
         Ok(())
     }

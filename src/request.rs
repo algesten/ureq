@@ -674,7 +674,7 @@ fn do_call(
     body: SendBody,
 ) -> Result<Response<Body>, Error> {
     if !query_extra.is_empty() {
-        request.uri().ensure_valid_url()?;
+        request.uri().ensure_scheme_and_authority()?;
         request = amend_request_query(request, query_extra.into_iter());
     }
     let response = agent.run_via_middleware(request, body)?;

@@ -121,8 +121,9 @@ impl<'a> Target<'a> {
 
         // Do not resolve the target locally, instead pass (host, port)
         // to the proxy and let it resolve. An IP address is passed as one.
+        details.uri.ensure_valid_url()?;
         let (_, port) = details.uri.host_port();
-        // unwrap is ok because run() checks ensure_valid_url().
+        // unwrap is ok because ensure_valid_url() checks it.
         let host = details.uri.authority().unwrap().host_bare();
 
         match host.parse() {

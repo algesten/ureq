@@ -432,9 +432,10 @@ fn connect(
     uri: &Uri,
     timings: &mut CallTimings,
 ) -> Result<Connection, Error> {
-    // Before resolving the URI we need to ensure it is a full URI. We
-    // cannot make requests with partial uri like "/path".
-    uri.ensure_valid_url()?;
+    // Before resolving the URI we need to ensure it has a scheme and authority.
+    // Scheme validation is left to the resolver and connector chain so custom
+    // transports can handle schemes like http+unix.
+    uri.ensure_scheme_and_authority()?;
 
     let use_pool = config.can_share_pool_with(&agent.config);
     let max_idle_age = config.max_idle_age().into();

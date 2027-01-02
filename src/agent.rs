@@ -481,4 +481,72 @@ mod test {
         assert!(dbg.contains("jar: SharedCookieJar"));
         assert!(!dbg.contains("s3cr3t"));
     }
+
+    #[test]
+    fn custom_scheme_with_custom_transport() {
+        use std::io::{Read, Write};
+        use std::net::{SocketAddr, TcpListener};
+        use std::thread;
+
+        use crate::http::Uri;
+        use crate::transport::{NextTimeout, TcpConnector};
+        use crate::unversioned::resolver::{ResolvedSocketAddrs, Resolver};
+
+        #[derive(Debug)]
+        struct FixedResolver(SocketAddr);
+
+        impl Resolver for FixedResolver {
+            fn resolve(
+                &self,
+                _uri: &Uri,
+                _config: &Config,
+                _timeout: NextTimeout,
+            ) -> Result<ResolvedSocketAddrs, crate::Error> {
+                let mut addrs = ResolvedSocketAddrs::from_fn(|_| self.0);
+                addrs.push(self.0);
+                Ok(addrs)
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let n = stream.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(
+                req.starts_with("GET /info?a=1&b=2 HTTP/1.1\r\n"),
+                "unexpected request: {req}"
+            );
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .unwrap();
+        });
+
+        let agent = Agent::with_parts(
+            Config::default(),
+            TcpConnector::default(),
+            FixedResolver(addr),
+        );
+        let mut res = agent
+            .get("http+unix://docker.sock/info?a=1")
+            .query("b", "2")
+            .call()
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        assert_eq!(res.body_mut().read_to_string().unwrap(), "ok");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn default_agent_rejects_unknown_scheme() {
+        let agent = Agent::new_with_defaults();
+        let err = agent
+            .get("http+unix://docker.sock/info")
+            .call()
+            .unwrap_err();
+        assert!(matches!(err, crate::Error::BadUri(_)), "{err:?}");
+        assert_eq!(err.to_string(), "bad uri: unknown scheme: http+unix");
+    }
 }

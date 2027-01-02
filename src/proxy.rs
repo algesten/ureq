@@ -1266,6 +1266,34 @@ mod tests {
     }
 
     #[test]
+    fn reject_unknown_scheme_before_connecting_to_proxy() {
+        let proxy = Proxy::new("http://127.0.0.1:8080").unwrap();
+        let agent = crate::Agent::config_builder()
+            .proxy(Some(proxy))
+            // Any attempt to resolve or connect to the proxy would time out.
+            .timeout_connect(Some(std::time::Duration::ZERO))
+            .build()
+            .new_agent();
+
+        let err = agent.get("xyz://example.com:1234/").call().unwrap_err();
+        assert!(matches!(err, Error::BadUri(_)), "{err:?}");
+    }
+
+    // The test transport intercepts requests before the SOCKS connectors.
+    #[cfg(not(feature = "_test"))]
+    #[test]
+    fn reject_unknown_scheme_with_socks_proxy_from_env() {
+        let proxy = Proxy::new_with_flag("socks5h://127.0.0.1:1080", None, true, None, false);
+        let agent = crate::Agent::config_builder()
+            .proxy(Some(proxy.unwrap()))
+            .build()
+            .new_agent();
+
+        let err = agent.get("http+unix://docker.sock/").call().unwrap_err();
+        assert!(matches!(err, Error::BadUri(_)), "{err:?}");
+    }
+
+    #[test]
     fn proxy_builder() {
         let proxy = Proxy::builder(ProxyProtocol::Socks4)
             .host("my-proxy.com")
