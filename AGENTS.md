@@ -224,8 +224,9 @@ too, or state in the pull request description why the sides differ.
   separate changes a user would look for separately, it gets more than one
   entry. Read several recent entries first and match their length and level
   of detail. Each entry is one unwrapped line of at most 90 characters,
-  counting from the leading spaces through the pull request number. Start with two spaces, `*` and a space. Use an imperative
-  verb that says what changes for the user. Wrap code identifiers in
+  counting from the leading spaces through the pull request number. Start
+  with two spaces, `*` and a space. Use an imperative verb that says what
+  changes for the user. Wrap code identifiers in
   backticks. End with the pull request number as `#1234`, adding it once the
   number is known. For a breaking change, put `(breaking)` immediately before
   the number.
